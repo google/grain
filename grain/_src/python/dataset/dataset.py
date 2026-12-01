@@ -48,6 +48,7 @@ from __future__ import annotations
 import abc
 import builtins
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+import dataclasses
 import functools
 import json
 import sys
@@ -76,6 +77,25 @@ _api_usage_counter = monitoring.Counter(
 
 T = TypeVar("T")
 S = TypeVar("S")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ValidationRequest:
+  """A request to validate an operation, as passed to `_validate_parents`.
+
+  Attributes:
+    operation: The name of the operation, such as `"batch"`. It is the name of
+      the dataset method that applies the operation, if there is one.
+    requester: The dataset or iterator that performs the operation and has its
+      parents validate it. It passes itself while it is constructed, so only its
+      type can be relied on: its attributes may not be set yet.
+    arguments: The arguments of the operation by name, as they were passed to
+      the requester. An argument that was not passed has its default value.
+  """
+
+  operation: str
+  requester: MapDataset | IterDataset | DatasetIterator
+  arguments: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
 
 class _Dataset:
@@ -113,6 +133,30 @@ class _Dataset:
       return None
     seed_sequence = np.random.SeedSequence(aggregated_seed)
     return seed_sequence.generate_state(1, dtype=np.uint32)[0]
+
+  def _validate_parents(self, request: ValidationRequest) -> None:
+    """Validates `request` on this dataset and, recursively, on its parents.
+
+    A dataset or iterator that performs an operation calls this method on its
+    parent, when it is constructed. This implementation only forwards
+    `request` to the parents of this dataset, so the parent of the requester,
+    its parents, and so on get to validate it.
+
+    A dataset overrides this method to reject an operation that must not be
+    performed on a dataset that is built on it: the override raises an error
+    for it. Otherwise, it calls `super()._validate_parents(request)`, so that
+    its parents validate `request` too. For example, `FilterMapDataset`
+    rejects the `batch` of a `MapDataset`, because it can discard elements.
+
+    An override that returns without calling `super()` accepts `request` for
+    its parents.
+
+    Args:
+      request: The request to validate.
+    """
+    # Some datasets do not call `__init__` and thus do not have `_parents`.
+    for parent in getattr(self, "_parents", ()):
+      parent._validate_parents(request)  # pylint: disable=protected-access
 
   @property
   def _element_spec(self) -> Any:  # PyTree[ShapeDtypeStructProtocol]
