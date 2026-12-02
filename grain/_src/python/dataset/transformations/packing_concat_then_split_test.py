@@ -13,6 +13,7 @@
 # limitations under the License.
 """Unit tests for ConcatThenSplitIterDataset."""
 
+import json
 from typing import Any
 
 from absl.testing import absltest
@@ -349,9 +350,13 @@ class ConcatThenSplitIterDatasetTest(parameterized.TestCase):
   @parameterized.product(
       checkpoint_steps=[{}, {2}, {0, 3}, {0, 1, 2, 3, 4, 5}],
       split_full_length_features=[True, False],
+      serialize_as_json=[False, True],
   )
   def test_checkpointing(
-      self, checkpoint_steps: set[int], split_full_length_features: bool
+      self,
+      checkpoint_steps: set[int],
+      split_full_length_features: bool,
+      serialize_as_json: bool,
   ):
     def _create_iter(state: dict[str, Any] | None):
       ds = packing_concat_then_split.ConcatThenSplitIterDataset(
@@ -370,6 +375,8 @@ class ConcatThenSplitIterDatasetTest(parameterized.TestCase):
     for step in range(6):
       if step in checkpoint_steps:
         state = ds_iter.get_state()
+        if serialize_as_json:
+          state = json.loads(json.dumps(state))
         ds_iter = _create_iter(state)
       actual_elements.append(next(ds_iter))
 
@@ -473,12 +480,14 @@ class ConcatThenSplitIterDatasetTest(parameterized.TestCase):
       num_observations=list(range(12)),
       recreate_iter=[True, False],
       split_full_length_features=[True, False],
+      serialize_as_json=[False, True],
   )
   def test_checkpointing_after_stop_iteration(
       self,
       num_observations: int,
       recreate_iter: bool,
       split_full_length_features: bool,
+      serialize_as_json: bool,
   ):
     def _create_iter(state: dict[str, Any] | None):
       ds = packing_concat_then_split.ConcatThenSplitIterDataset(
@@ -501,10 +510,15 @@ class ConcatThenSplitIterDatasetTest(parameterized.TestCase):
 
     # Check that we can still restore the checkpoint.
     final_state = ds_iter.get_state()
+    restored_state = (
+        json.loads(json.dumps(final_state))
+        if serialize_as_json
+        else final_state
+    )
     if recreate_iter:
-      ds_iter = _create_iter(final_state)
+      ds_iter = _create_iter(restored_state)
     else:
-      ds_iter.set_state(final_state)
+      ds_iter.set_state(restored_state)
 
     with self.assertRaises(StopIteration):
       next(ds_iter)

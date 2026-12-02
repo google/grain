@@ -50,6 +50,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     thread when `prefetch_buffer_size` is 0. The thread and `__next__` then
     read from the parent iterator at the same time, which could, for example,
     return an element twice.
+  * Fixed `ConcatThenSplitIterDataset` checkpoint restore skipping an element
+    or raising `ValueError` after JSON deserialization (e.g. via Orbax
+    `CheckpointHandler`), where `_EMPTY_SLICE` (`(-1, -1)`) was decoded as a
+    list (`[-1, -1]`).
 
 ## Grain 0.2.19 (November 13, 2026)
 
