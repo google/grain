@@ -38,11 +38,11 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 
 * Bug fixes:
   * Fixes `mp_prefetch` workers starting one after another instead of in
-    parallel when the iterator state is read or set before the first `next()`,
-    e.g. under a `ThreadPrefetchIterDataset` / `grain.experimental.device_put`
-    or when restoring a checkpoint. `InterleaveDatasetIterator` now starts all
-    the iterators created by `get_state()` / `set_state()` on its first
-    `next()`.
+    parallel when the iterator state is read or set before `next()` (e.g.
+    under a `ThreadPrefetchIterDataset` / `grain.experimental.device_put`,
+    when restoring a checkpoint, or after `start_prefetch()` / `next()`).
+    `InterleaveDatasetIterator` now starts all sub-iterators in parallel on
+    the next `next()` call after `get_state()` / `set_state()`.
   * Fixes closing a `ProcessPrefetchDatasetIterator` taking 25 seconds per
     worker when the worker had more buffered output than fits in a pipe. The
     worker could not exit and was killed after a timeout.
