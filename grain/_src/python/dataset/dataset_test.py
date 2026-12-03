@@ -25,12 +25,16 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 import cloudpickle
 from grain._src.core import pytest
+from grain._src.core import sharding
 from grain._src.core import transforms
 import multiprocessing as mp
 from grain._src.python import options
 from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
+from grain._src.python.dataset import elastic_iterator
 from grain._src.python.dataset import stats as dataset_stats
+from grain._src.python.dataset.transformations import batch
+from grain._src.python.dataset.transformations import flatmap
 from grain._src.python.dataset.transformations import prefetch
 from grain._src.python.dataset.transformations import process_prefetch
 import grain._src.python.testing.experimental as test_util
@@ -1566,6 +1570,232 @@ class ReferenceCycleTest(parameterized.TestCase):
       gc.garbage.clear()
       gc.collect()
       gc.enable()
+
+
+class _RecordingMapDataset(IdentityMapDataset[_T]):
+  """Dataset that records the requests that it validates."""
+
+  def __init__(self, parent: dataset.MapDataset[_T]):
+    super().__init__(parent)
+    self.requests: list[dataset.ValidationRequest] = []
+
+  @override
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    self.requests.append(request)
+    super()._validate_parents(request)
+
+
+class _RejectingMapDataset(IdentityMapDataset[_T]):
+  """Dataset that rejects the requests that it validates."""
+
+  @override
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    raise TypeError(
+        f"`{request.operation}` of {type(request.requester).__name__}."
+    )
+
+
+class _AcceptingMapDataset(IdentityMapDataset[_T]):
+  """Dataset that accepts all requests for its parents."""
+
+  @override
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    pass
+
+
+class _NoInitMapDataset(dataset.MapDataset[int]):
+  """Dataset that does not call `MapDataset.__init__`."""
+
+  def __init__(self, length: int):  # pylint: disable=super-init-not-called
+    self._length = length
+
+  @override
+  def __len__(self) -> int:
+    return self._length
+
+  @override
+  def __getitem__(self, index):
+    if isinstance(index, slice):
+      return self.slice(index)
+    return index
+
+
+class ValidateParentsTest(parameterized.TestCase):
+
+  def test_batch_is_validated_by_parents(self):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+    map_ds = recording_ds.map(MapAddingOne())
+
+    map_batch_ds = map_ds.batch(2)
+
+    self.assertLen(recording_ds.requests, 1)
+    map_request = recording_ds.requests[0]
+    self.assertEqual(map_request.operation, "batch")
+    self.assertIs(map_request.requester, map_batch_ds)
+    self.assertEqual(
+        map_request.arguments,
+        {"batch_size": 2, "drop_remainder": False, "batch_fn": None},
+    )
+
+  def test_batch_dataset_class_is_validated_by_parents(self):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+    map_ds = recording_ds.map(MapAddingOne())
+
+    map_batch_ds = batch.BatchMapDataset(map_ds, batch_size=2)
+
+    self.assertEqual(
+        [(r.operation, r.requester) for r in recording_ds.requests],
+        [("batch", map_batch_ds)],
+    )
+
+  def test_apply_batch_is_validated_by_parents(self):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+
+    recording_ds.map(MapAddingOne()).apply(transforms.Batch(batch_size=2))
+
+    self.assertEqual([r.operation for r in recording_ds.requests], ["batch"])
+
+  def test_request_is_validated_by_all_parents(self):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+    other_recording_ds = _RecordingMapDataset(recording_ds)
+    ds = dataset.MapDataset.mix(
+        [dataset.MapDataset.range(4), other_recording_ds]
+    )
+
+    ds.batch(2)
+
+    self.assertLen(recording_ds.requests, 1)
+    self.assertEqual(other_recording_ds.requests, recording_ds.requests)
+
+  def test_other_transformations_are_not_validated(self):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+
+    ds = recording_ds.map(MapAddingOne()).shuffle(seed=1).to_iter_dataset()
+    ds = ds.filter(FilterKeepingOddElementsOnly())
+
+    self.assertEmpty(recording_ds.requests)
+    self.assertCountEqual(list(ds), [1, 3])
+
+  def test_error_of_parent_is_raised(self):
+    ds = _RejectingMapDataset(dataset.MapDataset.range(4)).map(MapAddingOne())
+
+    with self.assertRaisesRegex(TypeError, "`batch` of BatchMapDataset"):
+      ds.batch(2)
+    with self.assertRaisesRegex(TypeError, "`batch` of BatchMapDataset"):
+      ds.apply(transforms.Batch(batch_size=2))
+    with self.assertRaisesRegex(TypeError, "`batch` of BatchMapDataset"):
+      batch.BatchMapDataset(ds, batch_size=2)
+
+  def test_dataset_can_accept_request_for_its_parents(self):
+    rejecting_ds = _RejectingMapDataset(dataset.MapDataset.range(4))
+    ds = _AcceptingMapDataset(rejecting_ds.map(MapAddingOne()))
+
+    ds = ds.batch(2)
+
+    self.assertEqual([b.tolist() for b in ds], [[1, 2], [3, 4]])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="filter",
+          make_sparse_ds=lambda ds: ds.filter(FilterKeepingOddElementsOnly()),
+          error="can not follow `MapDataset.filter`",
+      ),
+      dict(
+          testcase_name="flat_map",
+          make_sparse_ds=lambda ds: flatmap.FlatMapMapDataset(
+              ds, FlatMapAddingOne()
+          ),
+          error="can not follow `FlatMapMapDataset`",
+      ),
+  )
+  def test_sparse_dataset_rejects_batch_of_map_dataset_only(
+      self, make_sparse_ds, error
+  ):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+    sparse_ds = make_sparse_ds(recording_ds)
+    # The requesters are built on another dataset, so that their own
+    # construction does not validate `sparse_ds`.
+    map_batch_ds = batch.BatchMapDataset(
+        dataset.MapDataset.range(4), batch_size=2
+    )
+    iter_batch_ds = batch.BatchIterDataset(
+        dataset.MapDataset.range(4).to_iter_dataset(), batch_size=2
+    )
+    iter_request = dataset.ValidationRequest(
+        operation="batch", requester=iter_batch_ds
+    )
+    map_request = dataset.ValidationRequest(
+        operation="batch", requester=map_batch_ds
+    )
+
+    sparse_ds._validate_parents(iter_request)  # pylint: disable=protected-access
+    with self.assertRaisesRegex(ValueError, error):
+      sparse_ds._validate_parents(map_request)  # pylint: disable=protected-access
+
+    # The accepted request is forwarded to the parents; the rejected one is
+    # not.
+    self.assertEqual(recording_ds.requests, [iter_request])
+
+  def test_batch_of_dataset_without_parents(self):
+    ds = _NoInitMapDataset(4).batch(2)
+
+    self.assertEqual([b.tolist() for b in ds], [[0, 1], [2, 3]])
+
+  @parameterized.named_parameters(
+      dict(testcase_name="map", make_ds=lambda ds: ds.map(MapAddingOne())),
+      dict(
+          testcase_name="flat_map",
+          make_ds=lambda ds: flatmap.FlatMapMapDataset(ds, FlatMapAddingOne()),
+      ),
+  )
+  def test_elastic_iterator_is_validated_by_parents(self, make_ds):
+    recording_ds = _RecordingMapDataset(dataset.MapDataset.range(4))
+
+    it = elastic_iterator.ElasticIterator(
+        make_ds(recording_ds), 2, sharding.NoSharding()
+    )
+
+    self.assertLen(recording_ds.requests, 1)
+    request = recording_ds.requests[0]
+    self.assertEqual(request.operation, "elastic_iterator")
+    self.assertIs(request.requester, it)
+    self.assertEmpty(request.arguments)
+
+  def test_elastic_iterator_error_of_parent_is_raised(self):
+    ds = _RejectingMapDataset(dataset.MapDataset.range(4)).map(MapAddingOne())
+
+    with self.assertRaisesRegex(
+        TypeError, "`elastic_iterator` of ElasticIterator"
+    ):
+      elastic_iterator.ElasticIterator(ds, 2, sharding.NoSharding())
+
+  def test_dataset_can_accept_elastic_iterator_for_its_parents(self):
+    rejecting_ds = _RejectingMapDataset(dataset.MapDataset.range(4))
+    ds = _AcceptingMapDataset(rejecting_ds.map(MapAddingOne()))
+
+    # Does not raise. It is not iterated: `IdentityMapDataset` delegates slicing
+    # to its parent, so the datasets that the iterator builds skip `ds`.
+    elastic_iterator.ElasticIterator(ds, 2, sharding.NoSharding())
+
+  def test_elastic_iterator_of_dataset_without_parents(self):
+    it = elastic_iterator.ElasticIterator(
+        _NoInitMapDataset(4), 2, sharding.NoSharding()
+    )
+
+    self.assertEqual([b.tolist() for b in it], [[0, 1], [2, 3]])
+
+  def test_elastic_iterator_multiprocessing_error_precedes_validation(self):
+    ds = _RejectingMapDataset(dataset.MapDataset.range(4)).to_iter_dataset()
+
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not support multiprocess prefetching"
+    ):
+      elastic_iterator.ElasticIterator(
+          ds,
+          2,
+          sharding.NoSharding(),
+          multiprocessing_options=options.MultiprocessingOptions(num_workers=2),
+      )
 
 
 if __name__ == "__main__":

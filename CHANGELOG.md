@@ -54,6 +54,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     or raising `ValueError` after JSON deserialization (e.g. via Orbax
     `CheckpointHandler`), where `_EMPTY_SLICE` (`(-1, -1)`) was decoded as a
     list (`[-1, -1]`).
+  * Datasets now reject the operations that cannot be built on them
+    (`MapDataset.batch`, `ElasticIterator`) when those operations are
+    constructed, so the operations no longer need to know every unsupported
+    dataset class, including ones outside core Grain.
 
 ## Grain 0.2.19 (November 13, 2026)
 

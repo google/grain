@@ -77,8 +77,10 @@ py_test(
     deps = [
         ":base",
         ":dataset",
+        ":elastic_iterator",
         ":stats",
         "//grain/_src/core:pytest",
+        "//grain/_src/core:sharding",
         "//grain/_src/core:transforms",
         "//grain/_src/python:options",
         "//grain/_src/python/testing:experimental",
