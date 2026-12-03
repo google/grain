@@ -523,6 +523,7 @@ class BatchIterDataset(dataset.IterDataset[T]):
     super().__init__(parent)
     if batch_size <= 0:
       raise ValueError("batch_size must be positive.")
+    _validate_batch(self, parent, batch_size, drop_remainder, batch_fn)
     self._batch_size = batch_size
     self._drop_remainder = drop_remainder
     self._batch_fn = make_batch if batch_fn is None else batch_fn  # pyrefly: ignore[invalid-type-var]

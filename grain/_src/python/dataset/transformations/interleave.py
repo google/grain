@@ -579,6 +579,36 @@ class InterleaveIterDataset(dataset.IterDataset[T]):
     self._make_iter_buffer_size = make_iter_buffer_size
     self._iter_buffer_size = iter_buffer_size
 
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    """Validates `request` on the interleaved datasets, where it can.
+
+    The interleaved datasets are not in `_parents`, so this override forwards
+    `request` to them. It does not read `datasets` to do so:
+
+    * The datasets of a list or tuple validate `request`.
+    * A `MapDataset` of datasets validates `request` itself. Its elements do
+      not validate it: they are created when they are read.
+    * The datasets of any other sequence do not validate `request`, because
+      the sequence may create them when they are read.
+
+    An `elastic_iterator` request is not forwarded.
+
+    Args:
+      request: The request to validate.
+    """
+    if request.operation == "elastic_iterator":
+      # `ElasticIterator` restricts the datasets between itself and this
+      # dataset, not the interleaved datasets.
+      return
+    if isinstance(self._datasets, (list, tuple)):
+      datasets = self._datasets
+    elif isinstance(self._datasets, (dataset.MapDataset, dataset.IterDataset)):
+      datasets = (self._datasets,)
+    else:
+      datasets = ()
+    for interleaved_ds in datasets:
+      interleaved_ds._validate_parents(request)  # pylint: disable=protected-access
+
   def __iter__(self) -> dataset.DatasetIterator[T]:
     return InterleaveDatasetIterator(
         self._datasets,

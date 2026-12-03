@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Mapping, Sequence
+import dataclasses
 from typing import Any, Never, NoReturn, TypeVar, overload
 import warnings
 
@@ -39,6 +40,99 @@ _RANDOM_MAP_NOT_SUPPORTED_MESSAGE = (
     " number generator to the transformation. Use `random_map_with_key`, which"
     " passes a PyTorch PRNG key, instead."
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class _PyTorchSpecificOperation:
+  """An operation that `grain.experimental.torch` datasets perform differently.
+
+  Attributes:
+    is_lost: Returns whether the plain Grain operation with the given arguments
+      does something else than the operation of the `grain.experimental.torch`
+      datasets.
+    plain_grain_behavior: What the plain Grain operation does instead, for the
+      error message.
+    alternative: What else the caller can do, for the error message.
+  """
+
+  is_lost: Callable[[Mapping[str, Any]], bool]
+  plain_grain_behavior: str
+  alternative: str
+
+
+# By `dataset.ValidationRequest.operation`. The plain Grain operations with
+# these names are validated by `_validate_keeps_pytorch_behavior`.
+_PYTORCH_SPECIFIC_OPERATIONS = {
+    "batch": _PyTorchSpecificOperation(
+        # A `batch_fn` that the caller passes is used as is.
+        is_lost=lambda arguments: arguments["batch_fn"] is None,
+        plain_grain_behavior=(
+            "collate the elements into NumPy arrays instead of `torch.Tensor`s"
+        ),
+        alternative=(
+            " To collate with another function on purpose, pass `batch_fn`."
+        ),
+    ),
+    "random_map_with_key": _PyTorchSpecificOperation(
+        # A `RandomMapWithKey` makes its own keys. Only a plain callable
+        # gets a JAX key.
+        is_lost=lambda arguments: not isinstance(
+            arguments["transform"], transforms.RandomMapWithKey
+        ),
+        plain_grain_behavior=(
+            "pass a JAX PRNG key instead of a PyTorch one to the transformation"
+        ),
+        alternative=(
+            " A `RandomMapWithKey`, such as `TorchRandomMapWithKey`, can"
+            " be passed as is."
+        ),
+    ),
+    # The `mp_prefetch` of the `grain.experimental.torch` datasets does not get
+    # here: `_TorchIpcEncodeIterDataset` accepts it for its parents.
+    "mp_prefetch": _PyTorchSpecificOperation(
+        is_lost=lambda arguments: True,
+        plain_grain_behavior=(
+            "neither limit the PyTorch threads of the worker processes"
+            " (`worker_intra_op_threads` would be ignored) nor pass tensors"
+            " through Grain's shared memory"
+        ),
+        alternative=(
+            " `grain.experimental.torch.mp_prefetch(ds, ...)` can be used too."
+        ),
+    ),
+}
+
+
+def _validate_keeps_pytorch_behavior(
+    request: dataset.ValidationRequest,
+) -> None:
+  """Raises `TypeError` if the operation of `request` loses PyTorch behavior.
+
+  The requester is a plain Grain dataset that is built on a
+  `grain.experimental.torch` dataset. Its operation is the one of plain Grain,
+  not the one of the `grain.experimental.torch` datasets.
+
+  Args:
+    request: The request of a `grain.MapDataset` or `grain.IterDataset` that is
+      built on a `grain.experimental.torch` dataset.
+  """
+  specific = _PYTORCH_SPECIFIC_OPERATIONS.get(request.operation)
+  if specific is None or not specific.is_lost(request.arguments):
+    return
+  if isinstance(request.requester, dataset.MapDataset):
+    kind = "MapDataset"
+  else:
+    kind = "IterDataset"
+  raise TypeError(
+      f"`{request.operation}` of plain Grain"
+      f" (`{type(request.requester).__name__}`) is applied to a"
+      f" `grain.{kind}` that is built on a `grain.experimental.torch` dataset."
+      f" It would {specific.plain_grain_behavior}. To keep the PyTorch"
+      " behavior, convert the dataset with"
+      f" `grain.experimental.torch.{kind}.from_dataset(ds)` before calling"
+      f" `{request.operation}`, or build it with `pipe`, which returns a"
+      f" `grain.experimental.torch` dataset.{specific.alternative}"
+  )
 
 
 # The PyTorch `MapDataset` and `IterDataset` below are thin facades: each one
@@ -319,6 +413,12 @@ class MapDataset(dataset.MapDataset[T], metaclass=_TorchMapDatasetMeta):
   transformation on it, so default seeds, slicing, and shared-memory batching
   behave exactly as in ``grain.MapDataset``.
 
+  A ``grain.MapDataset`` class that is called on this dataset returns a plain
+  Grain dataset. Its ``batch`` and ``random_map_with_key`` methods raise
+  ``TypeError`` rather than silently use the defaults of plain Grain. Use
+  ``pipe`` or ``from_dataset`` to get a ``grain.experimental.torch`` dataset
+  back.
+
   Example usage::
 
     import torch
@@ -370,6 +470,12 @@ class MapDataset(dataset.MapDataset[T], metaclass=_TorchMapDatasetMeta):
 
   def __len__(self) -> int:
     return len(self._inner)
+
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    # The requester is a plain Grain dataset that is built on this one: the
+    # methods of this class build their datasets on `_inner`.
+    _validate_keeps_pytorch_behavior(request)
+    super()._validate_parents(request)
 
   @overload
   def __getitem__(self, index: builtins.slice) -> MapDataset[T]:
@@ -642,6 +748,17 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
   Each instance wraps a plain ``grain.IterDataset`` and builds every
   transformation on it, so the pipeline behaves exactly as in
   ``grain.IterDataset``.
+
+  A ``grain.IterDataset`` class that is called on this dataset, such as
+  ``grain.experimental.InterleaveIterDataset``, returns a plain Grain dataset.
+  Its ``batch``, ``random_map_with_key`` and ``mp_prefetch`` methods raise
+  ``TypeError`` rather than silently use the defaults of plain Grain. Use
+  ``pipe`` or ``from_dataset`` to get a ``grain.experimental.torch`` dataset
+  back::
+
+    ds = grain.experimental.InterleaveIterDataset(shards, cycle_length=4)
+    ds = grain_torch.IterDataset.from_dataset(ds)
+    ds = ds.batch(2)  # Batches are `torch.Tensor`s.
   """
 
   _MUTATES_ELEMENT_SPEC = False
@@ -671,6 +788,12 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
     # Then the wrapped dataset is not the end of the pipeline either.
     if value:
       self._inner.has_child = True
+
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    # The requester is a plain Grain dataset that is built on this one: the
+    # methods of this class build their datasets on `_inner`.
+    _validate_keeps_pytorch_behavior(request)
+    super()._validate_parents(request)
 
   @classmethod
   def from_dataset(cls, ds: dataset.IterDataset[T]) -> IterDataset[T]:

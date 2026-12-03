@@ -75,6 +75,19 @@ The datasets support the same methods as ``grain.MapDataset`` and
 ``grain.IterDataset``; see their documentation for the transformations that are
 not specific to PyTorch.
 
+Dataset classes of plain Grain, such as
+``grain.experimental.InterleaveIterDataset``, return plain Grain datasets, which
+do not have the PyTorch defaults. On a plain Grain dataset that is built on a
+``grain.experimental.torch`` dataset, ``batch``, ``random_map_with_key`` and
+``mp_prefetch`` raise an error rather than silently use the defaults of plain
+Grain. Apply such a class with ``pipe``, or convert its result with
+``from_dataset``, to keep the PyTorch defaults::
+
+  ds = ds.pipe(grain.experimental.WindowShuffleIterDataset, window_size=64)
+
+  ds = grain.experimental.InterleaveIterDataset(shards, cycle_length=4)
+  ds = grain_torch.IterDataset.from_dataset(ds)
+
 This module is experimental and its API may change. It relies on PyTorch's
 ``torch.func._random`` module, which is experimental as well.
 """

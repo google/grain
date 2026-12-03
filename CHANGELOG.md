@@ -31,6 +31,11 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
       `batch` uses `torch.utils.data.default_collate`, `mp_prefetch`
       applies the behavior above, and iterators implement `state_dict` and
       `load_state_dict` for `torch.distributed.checkpoint`.
+    - `batch`, `random_map_with_key` and `mp_prefetch` raise an error on a
+      `grain.MapDataset` or `grain.IterDataset` that is built on a
+      `grain.experimental.torch` dataset, for example by
+      `InterleaveIterDataset`, rather than silently use the defaults of plain
+      Grain. Use `pipe` or `from_dataset` to keep the PyTorch defaults.
 
 * Breaking changes:
 
