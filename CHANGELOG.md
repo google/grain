@@ -54,6 +54,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     or raising `ValueError` after JSON deserialization (e.g. via Orbax
     `CheckpointHandler`), where `_EMPTY_SLICE` (`(-1, -1)`) was decoded as a
     list (`[-1, -1]`).
+  * Fixed `RebatchIterDataset` returning an extra empty batch instead of
+    stopping when an iterator state taken after the last element is restored
+    and the last parent batch ended exactly at the end of a rebatched batch.
 
 ## Grain 0.2.19 (November 13, 2026)
 

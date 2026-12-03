@@ -364,6 +364,31 @@ class RebatchIterDatasetTest(parameterized.TestCase):
     )
     assert_equal_output_after_checkpoint(ds)
 
+  @parameterized.parameters(
+      dict(num_elements=20, batch_size=3, rebatch_size=4),
+      dict(num_elements=12, batch_size=3, rebatch_size=4),
+      dict(num_elements=30, batch_size=3, rebatch_size=5),
+      dict(num_elements=6, batch_size=2, rebatch_size=3),
+  )
+  def test_set_state_after_last_element_stops(
+      self, num_elements, batch_size, rebatch_size
+  ):
+    parent_ds = (
+        dataset.MapDataset.range(num_elements)
+        .batch(batch_size)
+        .to_iter_dataset()
+    )
+    ds = rebatch.RebatchIterDataset(parent_ds, batch_size=rebatch_size)
+    ds_iter = iter(ds)
+    num_batches = len(list(ds))
+    for _ in range(num_batches):
+      next(ds_iter)
+    state = ds_iter.get_state()
+
+    restored_iter = iter(ds)
+    restored_iter.set_state(state)
+    self.assertEmpty(list(restored_iter))
+
   def test_example_docstring(self):
     parent_ds = dataset.MapDataset.range(1, 9).batch(2).to_iter_dataset()
     self.assertLen(list(parent_ds), 4)
