@@ -42,6 +42,11 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 * Deprecations:
 
 * Bug fixes:
+  * Fixes exception and traceback reference cycles in
+    `ThreadPrefetchDatasetIterator`, `ProcessPrefetchDatasetIterator`, and
+    `reconstruct_traceback` so exhausted and errored iterators (and their
+    buffered batches) are freed immediately by reference counting rather than
+    waiting for cyclic GC.
   * Fixes `mp_prefetch` workers starting one after another instead of in
     parallel when the iterator state is read or set before `next()` (e.g.
     under a `ThreadPrefetchIterDataset` / `grain.experimental.device_put`,

@@ -13,10 +13,13 @@
 # limitations under the License.
 """Tests for traceback filtering utilities."""
 
+import gc
 import pathlib
+import sysconfig
 import traceback
 from typing import Callable
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -283,6 +286,42 @@ class TracebackUtilTest(parameterized.TestCase):
       self.assertEqual(
           reconstructed_summary[i][0].f_code.co_name, expected_name
       )
+
+  def test_reconstruct_traceback_does_not_pin_caller_without_gc(self):
+    gc.collect()
+    gc.disable()
+    self.addCleanup(gc.enable)
+
+    class _Marker:
+      pass
+
+    picklable_tb = traceback_util.PicklableTraceback(
+        frames=[
+            traceback_util.PicklableFrame(
+                filename="worker.py",
+                lineno=10,
+                name="worker_fn",
+                line="raise ValueError('boom')",
+            ),
+        ]
+    )
+
+    def _call_reconstruct() -> tuple[weakref.ref, list[weakref.ref]]:
+      marker = _Marker()
+      marker_ref = weakref.ref(marker)
+      tb = traceback_util.reconstruct_traceback(picklable_tb)
+      # The synthetic frames' code stays alive while its exec namespace and
+      # function reference each other.
+      code_refs = [weakref.ref(f.f_code) for f, _ in traceback.walk_tb(tb)]
+      self.assertNotEmpty(code_refs)
+      del tb
+      return marker_ref, code_refs
+
+    marker_ref, code_refs = _call_reconstruct()
+    self.assertIsNone(marker_ref())
+    # Free-threaded builds defer refcounting of code objects to the GC.
+    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+      self.assertEqual([r() for r in code_refs], [None] * len(code_refs))
 
 
 class AddOneTransform(grain.transforms.Map):

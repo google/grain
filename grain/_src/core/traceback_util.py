@@ -23,7 +23,6 @@ import dataclasses
 import functools
 import logging
 import pathlib
-import sys
 import traceback
 import types
 from typing import Any, TypeVar, cast
@@ -142,11 +141,11 @@ def reconstruct_traceback(
       compiled = compile(code_str, filename, "exec")
       namespace = {"_TracebackConstructorError": _TracebackConstructorError}
       exec(compiled, namespace)  # pylint: disable=exec-used
-      func = namespace[funcname]
+      func = namespace.pop(funcname)
       try:
         func()
-      except _TracebackConstructorError:
-        _, _, current_tb = sys.exc_info()
+      except _TracebackConstructorError as e:
+        current_tb = e.__traceback__
         assert current_tb is not None
         if current_tb.tb_next:
           frame_tb = current_tb.tb_next
@@ -164,7 +163,12 @@ def reconstruct_traceback(
           funcname,
           exc_info=True,
       )
-  return tb
+  try:
+    return tb
+  finally:
+    # These locals reach this frame through tracebacks; clear them so the cycle
+    # does not pin the caller stack.
+    tb = current_tb = frame_tb = None
 
 
 def include_frame(f: types.FrameType) -> bool:

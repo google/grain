@@ -13,14 +13,18 @@
 # limitations under the License.
 from concurrent import futures
 import dataclasses
+import gc
 import os
 import sys
 import threading
 import time
+import traceback
 from typing import TypeVar, cast
 from unittest import mock
+import weakref
 
 from absl.testing import absltest
+from absl.testing import flagsaver
 from absl.testing import parameterized
 from grain._src.core import transforms
 import multiprocessing as mp
@@ -673,6 +677,70 @@ class _ThreadPrefetchIterDatasetTestBase(parameterized.TestCase):
     it = ds.__iter__()
     _ = list(it)
     self.assertEmpty(list(it))
+
+  def test_exhausted_iterator_and_last_batch_freed_without_gc(self):
+    gc.collect()
+    gc.disable()
+    self.addCleanup(gc.enable)
+
+    def _exhaust() -> tuple[weakref.ref, weakref.ref]:
+      parent_ds = (
+          dataset.MapDataset.range(3)
+          .map(lambda x: np.full(16, x, dtype=np.float32))
+          .to_iter_dataset()
+      )
+      ds = self._make_prefetch_dataset(parent_ds, prefetch_buffer_size=2)
+      it = ds.__iter__()
+      it_ref = weakref.ref(it)
+      *_, last_batch = it
+      batch_ref = weakref.ref(last_batch)
+      return it_ref, batch_ref
+
+    it_ref, batch_ref = _exhaust()
+    self.assertIsNone(it_ref())
+    self.assertIsNone(batch_ref())
+
+  # Traceback filtering drops the Grain-internal frames that form the cycle.
+  @flagsaver.flagsaver(grain_py_traceback_filtering='off')
+  def test_error_iterator_and_last_batch_freed_without_gc(self):
+    gc.collect()
+    gc.disable()
+    self.addCleanup(gc.enable)
+
+    def _failing_map(x: int) -> np.ndarray:
+      if x == 1:
+        raise ValueError('boom')
+      return np.full(16, x, dtype=np.float32)
+
+    def _trigger_error() -> tuple[weakref.ref, weakref.ref]:
+      # The default read prefetch also keeps the iterator alive after an
+      # error, so the assertions below would fail regardless of this fix.
+      parent_ds = (
+          dataset.MapDataset.range(3)
+          .map(_failing_map)
+          .to_iter_dataset(
+              options.ReadOptions(num_threads=0, prefetch_buffer_size=0)
+          )
+      )
+      ds = self._make_prefetch_dataset(parent_ds, prefetch_buffer_size=2)
+      it = ds.__iter__()
+      it_ref = weakref.ref(it)
+      batch_ref = weakref.ref(next(it))
+      # Not assertRaises: it clears traceback frames, which hides the cycle.
+      try:
+        next(it)
+      except ValueError as e:
+        self.assertIn(
+            '_failing_map',
+            [f.name for f in traceback.extract_tb(e.__traceback__)],
+        )
+      else:
+        self.fail('Expected ValueError to be raised.')
+      return it_ref, batch_ref
+
+    it_ref, batch_ref = _trigger_error()
+    self.assertIsNone(it_ref())
+    self.assertIsNone(batch_ref())
 
   def test_nonnative_iterator(self):
 

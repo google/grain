@@ -557,13 +557,15 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
         ):
           self._stop_prefetch()
         self._exhausted = True
-        if isinstance(err, StopIteration):
-          raise err
-        if err_traceback is not None:
+        if not isinstance(err, StopIteration) and err_traceback is not None:
           err = err.with_traceback(
               traceback_util.reconstruct_traceback(err_traceback)
           )
-        raise err
+        try:
+          raise err
+        finally:
+          # Break the `err -> __traceback__ -> __next__ frame -> err` cycle.
+          err = None
       self._state = state
       self._next_index = next_index
     with self._stats.record_self_time(offset_ns=timer.value()):

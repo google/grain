@@ -630,7 +630,11 @@ class ThreadPrefetchDatasetIterator(dataset.DatasetIterator[T]):
 
     if err is not None:
       self._stop_prefetch()
-      raise err
+      try:
+        raise err
+      finally:
+        # Break the `err -> __traceback__ -> __next__ frame -> err` cycle.
+        err = None
     self._state = state
     if self._next_index is not None:
       self._next_index += 1
