@@ -15,14 +15,17 @@
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import functools
 import math
 import mmap
 from multiprocessing import pool
 from multiprocessing import shared_memory
+import os
+import sys
 import threading
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from grain._src.core import tree_lib
 import numpy as np
@@ -43,9 +46,59 @@ class SharedMemoryArrayMetadata:
 
 
 def _del_shm(shm: shared_memory.SharedMemory, unlink: bool) -> None:
+  """Closes `shm` and, if `unlink`, unlinks it unless that was done at exit."""
   shm.close()
-  if unlink:
+  if not unlink:
+    return
+  # The block stays in `_blocks_to_unlink` until it is unlinked, here or by
+  # `_unlink_blocks_at_exit`: the one that removes it unlinks it. This call may
+  # never happen: the pool for asynchronous deletion drops the deletions that
+  # are still queued when it is terminated, which happens when the interpreter
+  # exits.
+  is_registered = _blocks_to_unlink.pop(shm.name, None) is not None
+  if is_registered or not _exiting:
+    # Another array of the same block in this process, deleted at the same
+    # time, may have unlinked it already.
+    _unlink_if_exists(shm)
+
+
+# The shared memory blocks that this process still has to unlink, by name: those
+# of the live arrays that `SharedMemoryArray.unlink_on_del` was called on, and
+# of the deleted ones whose deletion is still queued. `_unlink_blocks_at_exit`
+# unlinks the blocks that are left when the interpreter exits:
+# `SharedMemoryArray.__del__` cannot unlink them once the interpreter is
+# finalizing, and the queued deletions are dropped.
+_blocks_to_unlink: dict[str, shared_memory.SharedMemory] = {}
+# Whether `_unlink_blocks_at_exit` was called.
+_exiting = False
+
+
+def _unlink_if_exists(shm: shared_memory.SharedMemory) -> None:
+  try:
     shm.unlink()
+  except FileNotFoundError:
+    pass  # Another owner of the block has already unlinked it.
+
+
+@atexit.register
+def _unlink_blocks_at_exit() -> None:
+  """Unlinks the shared memory blocks that are still in `_blocks_to_unlink`.
+
+  The blocks stay mapped, so the arrays remain valid until the process exits.
+  """
+  global _exiting
+  _exiting = True
+  while _blocks_to_unlink:
+    try:
+      _, shm = _blocks_to_unlink.popitem()
+    except KeyError:
+      break  # Another thread deleted the last array.
+    _unlink_if_exists(shm)
+
+
+if hasattr(os, "register_at_fork"):
+  # A forked process must not unlink the blocks of its parent when it exits.
+  os.register_at_fork(after_in_child=_blocks_to_unlink.clear)
 
 
 class SharedMemoryArray(np.ndarray):
@@ -173,8 +226,39 @@ class SharedMemoryArray(np.ndarray):
   def unlink_on_del(self) -> None:
     """Mark this object responsible for unlinking the shared memory."""
     self._unlink_on_del = True
+    shm = self.shm
+    # As in `__del__`, only the array that owns the shared memory unlinks it.
+    if shm is None or not isinstance(self.base, mmap.mmap):
+      return
+    _blocks_to_unlink[shm.name] = shm
+    if _exiting and _blocks_to_unlink.pop(shm.name, None) is not None:
+      # `_unlink_blocks_at_exit` has already run, and `__del__` may not be able
+      # to unlink the block anymore.
+      _unlink_if_exists(shm)
 
-  def __del__(self) -> None:
+  def __del__(
+      self,
+      # Bound when the method is defined: the globals of this module may already
+      # be cleared when this is called.
+      is_finalizing: Callable[[], bool] = sys.is_finalizing,
+      module_globals: dict[str, Any] = globals(),
+  ) -> None:
+    if is_finalizing() or any(
+        module_globals.get(name) is None
+        for name in (
+            "mmap",
+            "shared_memory",
+            "SharedMemoryArray",
+            "_blocks_to_unlink",
+            "_del_shm",
+        )
+    ):
+      # The interpreter is finalizing, or this module is torn down, e.g. with
+      # its subinterpreter, which sets its globals to `None` in two passes:
+      # the globals and modules that are needed to close the shared memory may
+      # already be cleared. At interpreter exit, `_unlink_blocks_at_exit` has
+      # unlinked the shared memory, and it is unmapped when the process exits.
+      return
     # Ensure that this array is not a view before closing shared memory
     if not isinstance(self.base, mmap.mmap):
       return
@@ -182,18 +266,30 @@ class SharedMemoryArray(np.ndarray):
     outstanding_del_requests = SharedMemoryArray._outstanding_del_requests
     shm = self.shm
     assert isinstance(shm, shared_memory.SharedMemory)
-    if thread_pool:
+    # The block is not unlinked again if `_unlink_blocks_at_exit` did it.
+    # `_del_shm` removes it from `_blocks_to_unlink` only if it unlinks it, so
+    # another array of the same block in this process, which does not own it,
+    # leaves it registered.
+    is_registered = shm.name in _blocks_to_unlink
+    unlink = self._unlink_on_del and (is_registered or not _exiting)
+    # Once the interpreter exits, the deletion runs here: the pool may already
+    # be stopped by its exit finalizer, which leaves it in the `RUN` state, so
+    # it would accept the deletion and never run it.
+    if thread_pool and not _exiting:
       assert outstanding_del_requests is not None
       # We use a semaphore to make sure that we don't accumulate too many
       # requests to close/unlink shared memory, which could lead to OOM errors.
       if outstanding_del_requests.acquire(blocking=False):
-        thread_pool.apply_async(
-            SharedMemoryArray.close_shm_async, args=(shm, self._unlink_on_del)
-        )
-      else:
-        _del_shm(shm, unlink=self._unlink_on_del)
-    else:
-      _del_shm(shm, unlink=self._unlink_on_del)
+        try:
+          thread_pool.apply_async(
+              SharedMemoryArray.close_shm_async, args=(shm, unlink)
+          )
+          return
+        except ValueError:
+          # The pool does not run anymore: it is terminated when the interpreter
+          # exits.
+          outstanding_del_requests.release()
+    _del_shm(shm, unlink=unlink)
 
 
 def _copy_leaf_to_shm(leaf: Any, min_size: int = 0) -> Any:

@@ -1916,7 +1916,17 @@ class DatasetIterator(Iterator[T], abc.ABC):
 
   # pylint: enable=protected-access
 
-  def __del__(self):
+  def __del__(
+      self,
+      # Bound when the method is defined: the globals of this module may already
+      # be cleared when the interpreter is finalizing.
+      is_finalizing: Callable[[], bool] = sys.is_finalizing,
+  ):
+    if is_finalizing():
+      # The modules that `close` needs may already be torn down. The worker
+      # processes are closed before, when the interpreter exits, and the
+      # threads are daemon threads.
+      return
     self.close()
 
 

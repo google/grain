@@ -1572,6 +1572,20 @@ class ReferenceCycleTest(parameterized.TestCase):
       gc.enable()
 
 
+class DatasetIteratorDelTest(absltest.TestCase):
+
+  def test_del_closes_iterator_unless_interpreter_is_finalizing(self):
+    ds = dataset.MapDataset.range(4).to_iter_dataset().map(MapAddingOne())
+    it = ds.__iter__()
+
+    it.__del__(is_finalizing=lambda: True)
+    self.assertFalse(it._closed)  # pylint: disable=protected-access
+    self.assertEqual(next(it), 1)
+
+    it.__del__()
+    self.assertTrue(it._closed)  # pylint: disable=protected-access
+
+
 class _RecordingMapDataset(IdentityMapDataset[_T]):
   """Dataset that records the requests that it validates."""
 
