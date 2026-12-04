@@ -12,6 +12,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     along with the `grain.transforms.RandomMapWithKey` protocol and
     `grain.transforms.JaxRandomMapWithKey` (the default for plain callables).\
     NOTE: These APIs are experimental and the API and implementation may change.
+  * `FirstFitPackIterDataset` and `BestFitPackIterDataset` accept
+    array-likes, such as `torch.Tensor`s, and pack them into NumPy
+    buffers, instead of failing with a bare `AssertionError`.
   * Added the experimental `grain.experimental.torch` module for PyTorch
     pipelines:
     - `TorchRandomMapWithKey`, a `RandomMapWithKey` that passes a

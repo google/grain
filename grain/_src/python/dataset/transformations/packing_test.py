@@ -69,6 +69,20 @@ class _PackedBatchSizeBytesTestMixin:
     self.assertRaises(ValueError, iterator.get_packed_batch_size_bytes)  # pyrefly: ignore[missing-attribute]
 
 
+class _ArrayLike:
+  """An array-like that is not a NumPy array, such as a `torch.Tensor`."""
+
+  def __init__(self, values: Any):
+    self._values = np.asarray(values)
+
+  def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+    del copy  # Unused.
+    return self._values if dtype is None else self._values.astype(dtype)
+
+  def __len__(self) -> int:
+    return len(self._values)
+
+
 class FirstFitPackIterDatasetTest(
     _PackedBatchSizeBytesTestMixin, testing_util.BaseFirstFitPackIterDatasetTest
 ):
@@ -103,6 +117,25 @@ class FirstFitPackIterDatasetTest(
         packed_ds_first_element["x"],
         np.array([1, 2, 6, 0]),
     )
+
+  def test_packs_array_likes(self):
+    ds = source.SourceMapDataset([  # pyrefly: ignore[bad-argument-type]
+        {"x": _ArrayLike([1, 2])},
+        {"x": _ArrayLike([3, 4, 5])},
+        {"x": _ArrayLike([6])},
+    ]).to_iter_dataset()
+    ds = packing.FirstFitPackIterDataset(
+        ds,
+        length_struct={"x": 4},
+        num_packing_bins=2,
+        shuffle_bins=False,
+    )
+
+    element = next(iter(ds))
+
+    self.assertIsInstance(element["x"], np.ndarray)
+    np.testing.assert_array_equal(element["x"], [1, 2, 6, 0])
+    np.testing.assert_array_equal(element["x_segment_ids"], [1, 1, 2, 0])
 
 
 class BestFitPackIterDatasetTest(
