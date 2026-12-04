@@ -39,6 +39,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
       `grain.experimental.torch` dataset, for example by
       `InterleaveIterDataset`, rather than silently use the defaults of plain
       Grain. Use `pipe` or `from_dataset` to keep the PyTorch defaults.
+    - `batch` also collates the types registered with
+      `torch.utils._pytree`, such as dataclasses registered with
+      `register_dataclass`, into a batch of the same type.
 
 * Breaking changes:
 

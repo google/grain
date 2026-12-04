@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import time
 from typing import Any, NamedTuple
 from unittest import mock
@@ -34,11 +35,13 @@ import numpy as np
 
 torch_lib: Any = None
 torch_random: Any = None
+torch_pytree: Any = None
 dcp: Any = None
 try:
   import torch as torch_lib  # pylint: disable=g-import-not-at-top
   import torch.distributed.checkpoint as dcp  # pylint: disable=g-import-not-at-top
   from torch.func import _random as torch_random  # pylint: disable=g-import-not-at-top
+  import torch.utils._pytree as torch_pytree  # pylint: disable=g-import-not-at-top
 except ImportError:
   pass
 
@@ -58,6 +61,16 @@ class _AddRandomInt(transforms.RandomMap):
 class _Pair(NamedTuple):
   first: Any
   second: Any
+
+
+@dataclasses.dataclass
+class _Sample:
+  img: Any
+  label: Any
+
+
+if torch_lib is not None:
+  torch_pytree.register_dataclass(_Sample)
 
 
 class _ToStructure(transforms.Map):
@@ -393,6 +406,24 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
     self.assertEqual(
         _containers_and_shapes(spec), _containers_and_shapes(ds[0])
     )
+
+  def test_batch_collates_types_registered_with_torch_pytree(self):
+    ds = (
+        grain_torch.MapDataset.range(6)
+        .map(lambda i: {"sample": _Sample(torch_lib.full((3,), i), i)})
+        .batch(2)
+    )
+
+    batch = ds[1]
+    assert batch is not None
+
+    self.assertIsInstance(batch["sample"], _Sample)
+    self.assertTrue(
+        torch_lib.equal(
+            batch["sample"].img, torch_lib.tensor([[2, 2, 2], [3, 3, 3]])
+        )
+    )
+    self.assertEqual(batch["sample"].label.tolist(), [2, 3])
 
   def test_end_to_end_pipeline_with_mp_prefetch_and_dcp_checkpoint(self):
     source = [

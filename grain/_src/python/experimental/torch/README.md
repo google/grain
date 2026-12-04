@@ -53,7 +53,9 @@ document calls plain Grain. They behave the same except for the following:
     pass a NumPy random number generator to the transformation. Use
     `random_map_with_key` instead.
 *   `batch` collates with `torch.utils.data.default_collate` by default, so
-    batches are `torch.Tensor`s.
+    batches are `torch.Tensor`s. It also collates the types registered with
+    `torch.utils._pytree`, such as dataclasses registered with
+    `register_dataclass`.
 *   `mp_prefetch` limits each worker process to
     `MultiprocessingOptions.worker_intra_op_threads` PyTorch intra-op threads (1
     by default). It also passes CPU tensors between processes through Grain's
@@ -88,7 +90,8 @@ The public module also exports `DatasetOptions`, which is the same class as
 These modules have no public names:
 
 *   `batch.py`: the default `batch_fn`, which is
-    `torch.utils.data.default_collate` with element spec inference.
+    `torch.utils.data.default_collate` with element spec inference and support
+    for the types registered with `torch.utils._pytree`.
 *   `prefetch.py`: the implementation of `mp_prefetch`.
 
 ## Implementation notes
@@ -117,5 +120,5 @@ These modules have no public names:
 
 ## Tests
 
-Each `*_test.py` file tests the module of the same name. `dataset_test.py` also
-covers `batch.py`, and `prefetch_test.py` covers `options.py`.
+Each `*_test.py` file tests the module of the same name. `prefetch_test.py` also
+covers `options.py`.
