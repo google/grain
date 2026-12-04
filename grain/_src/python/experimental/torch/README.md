@@ -74,6 +74,9 @@ The public module re-exports the public names of these modules:
 *   `dataset.py`: `MapDataset`, `IterDataset`, `DatasetIterator` and
     `mp_prefetch`. The classes are facades over the plain Grain classes that
     supply the PyTorch defaults.
+*   `device_put.py`: `device_put`, the PyTorch counterpart of
+    `grain.experimental.device_put`, which prefetches elements to a PyTorch
+    device.
 *   `random_map.py`: `TorchRandomMapWithKey`, a `RandomMapWithKey` that
     derives a PyTorch PRNG key for each element.
 *   `options.py`: `MultiprocessingOptions`, which is
