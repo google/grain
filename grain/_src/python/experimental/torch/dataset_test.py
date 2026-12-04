@@ -433,6 +433,16 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
     )
     self.assertEqual(batch["sample"].label.tolist(), [2, 3])
 
+  def test_iterator_is_closed_at_exit(self):
+    it = iter(grain_torch.MapDataset.range(4).to_iter_dataset())
+    self.assertEqual(next(it), 0)
+
+    # Runs the finalizer that closes the iterator at exit, and only that one.
+    it._close_at_exit()  # pylint: disable=protected-access
+
+    with self.assertRaisesRegex(ValueError, "closed iterator"):
+      next(it)
+
   def test_end_to_end_pipeline_with_mp_prefetch_and_dcp_checkpoint(self):
     source = [
         (torch_lib.zeros((8,), dtype=torch_lib.bfloat16), i) for i in range(16)

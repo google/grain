@@ -66,6 +66,9 @@ document calls plain Grain. They behave the same except for the following:
 *   Iterators implement `state_dict` and `load_state_dict`, so they can be
     passed to `save` and `load` of `torch.distributed.checkpoint` next to the
     model and the optimizer. The state is stored per rank.
+*   Iterators close their pipeline at interpreter exit, so that an iterator that
+    is still referenced then releases the shared memory of the elements that
+    the pipeline buffered.
 
 ## Files
 
@@ -74,6 +77,9 @@ The public module re-exports the public names of these modules:
 *   `dataset.py`: `MapDataset`, `IterDataset`, `DatasetIterator` and
     `mp_prefetch`. The classes are facades over the plain Grain classes that
     supply the PyTorch defaults.
+*   `device_put.py`: `device_put`, the PyTorch counterpart of
+    `grain.experimental.device_put`, which prefetches elements to a PyTorch
+    device.
 *   `random_map.py`: `TorchRandomMapWithKey`, a `RandomMapWithKey` that
     derives a PyTorch PRNG key for each element.
 *   `options.py`: `MultiprocessingOptions`, which is
@@ -121,6 +127,10 @@ These modules have no public names:
     tensors as file descriptors that the main process fetches from the worker,
     which may have exited by then. The tensors that are not moved to shared
     memory, e.g. in a dataclass, are copied.
+*   **Closing at exit.** `DatasetIterator` registers a
+    `multiprocessing.util.Finalize` that closes the pipeline at interpreter
+    exit, before the finalizers of Grain's `mp_prefetch` iterators stop the
+    workers.
 *   **Checkpoints.** When it saves, `torch.distributed.checkpoint` keeps a
     single copy of each non-tensor value of a state dictionary across ranks.
     `IteratorCheckpointWrapper` therefore stores the state of each rank under a

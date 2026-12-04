@@ -20,6 +20,7 @@
 - ``batch`` collates elements into ``torch.Tensor``s.
 - ``mp_prefetch`` limits PyTorch threads in worker processes and passes CPU
   tensors between processes through shared memory.
+- ``device_put`` prefetches elements to a PyTorch device, such as a GPU.
 - Iterators can be checkpointed with ``torch.distributed.checkpoint``.
 
 PyTorch remains an optional dependency: importing ``grain`` or
@@ -108,6 +109,9 @@ from grain._src.python.experimental.torch.dataset import (
     IterDataset,
     MapDataset,
     mp_prefetch,
+)
+from grain._src.python.experimental.torch.device_put import (
+    device_put,
 )
 from grain._src.python.experimental.torch.distributed import (
     get_process_index_and_count,
