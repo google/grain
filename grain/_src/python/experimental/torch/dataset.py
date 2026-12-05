@@ -34,13 +34,6 @@ from grain._src.python.experimental.torch import random_map as torch_random_map
 T = TypeVar("T")
 S = TypeVar("S")
 
-_RANDOM_MAP_NOT_SUPPORTED_MESSAGE = (
-    "`random_map` and `RandomMap` transformations are not supported by"
-    " `grain.experimental.torch` datasets, because they pass a NumPy random"
-    " number generator to the transformation. Use `random_map_with_key`, which"
-    " passes a PyTorch PRNG key, instead."
-)
-
 
 @dataclasses.dataclass(frozen=True)
 class _PyTorchSpecificOperation:
@@ -228,7 +221,7 @@ def _apply_torch_transformations(
       case transforms.Map():
         ds = ds.map(transformation)
       case transforms.RandomMap():
-        raise NotImplementedError(_RANDOM_MAP_NOT_SUPPORTED_MESSAGE)
+        ds = ds.random_map(transformation)
       case transforms.RandomMapWithKey():
         ds = ds.random_map_with_key(transformation)
       case transforms.MapWithIndex():
@@ -403,8 +396,6 @@ class MapDataset(dataset.MapDataset[T], metaclass=_TorchMapDatasetMeta):
 
   - ``random_map_with_key`` passes PyTorch PRNG keys to plain callables
     (``TorchRandomMapWithKey``).
-  - ``random_map`` is not supported, because it passes a NumPy generator to the
-    transformation. Use ``random_map_with_key`` instead.
   - ``batch`` collates with ``torch.utils.data.default_collate`` by default.
   - Transformations return ``grain.experimental.torch.MapDataset``, and
     ``to_iter_dataset`` returns ``grain.experimental.torch.IterDataset``.
@@ -532,25 +523,26 @@ class MapDataset(dataset.MapDataset[T], metaclass=_TorchMapDatasetMeta):
 
   def random_map(
       self,
-      transform: transforms.RandomMap | Callable[..., Any],
+      transform: transforms.RandomMap | Callable[[T, Any], S],
       *,
       seed: int | None = None,
-  ) -> NoReturn:
-    """Not supported; use ``random_map_with_key`` instead.
+  ) -> MapDataset[S]:
+    """Returns a dataset transformed with a per-element NumPy generator.
 
-    ``grain.MapDataset.random_map`` passes a NumPy generator to ``transform``,
-    which makes it easy to mix NumPy arrays into a PyTorch pipeline.
-    ``random_map_with_key`` passes a PyTorch PRNG key instead.
+    Same as ``grain.MapDataset.random_map``: ``transform`` gets a
+    ``np.random.Generator``, so existing transformations written for plain
+    Grain can be used as they are. Use ``random_map_with_key`` for a
+    transformation that takes a PyTorch PRNG key instead.
 
     Args:
-      transform: Unused.
-      seed: Unused.
+      transform: A ``RandomMap`` or a callable ``fn(element, rng)``.
+      seed: An optional seed. Defaults to the seed derived from
+        ``ds.seed(...)``.
 
-    Raises:
-      NotImplementedError: Always.
+    Returns:
+      A ``MapDataset`` containing the transformed elements.
     """
-    del transform, seed  # Unused.
-    raise NotImplementedError(_RANDOM_MAP_NOT_SUPPORTED_MESSAGE)
+    return MapDataset(self._inner.random_map(transform, seed=seed))
 
   def random_map_with_key(
       self,
@@ -736,8 +728,6 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
 
   - ``random_map_with_key`` passes PyTorch PRNG keys to plain callables
     (``TorchRandomMapWithKey``).
-  - ``random_map`` is not supported, because it passes a NumPy generator to the
-    transformation. Use ``random_map_with_key`` instead.
   - ``batch`` collates with ``torch.utils.data.default_collate`` by default.
   - ``mp_prefetch`` limits PyTorch threads in worker processes and passes CPU
     tensors between processes through Grain's shared memory.
@@ -861,25 +851,26 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
 
   def random_map(
       self,
-      transform: transforms.RandomMap | Callable[..., Any],
+      transform: transforms.RandomMap | Callable[[T, Any], S],
       *,
       seed: int | None = None,
-  ) -> NoReturn:
-    """Not supported; use ``random_map_with_key`` instead.
+  ) -> IterDataset[S]:
+    """Returns a dataset transformed with a per-element NumPy generator.
 
-    ``grain.IterDataset.random_map`` passes a NumPy generator to ``transform``,
-    which makes it easy to mix NumPy arrays into a PyTorch pipeline.
-    ``random_map_with_key`` passes a PyTorch PRNG key instead.
+    Same as ``grain.IterDataset.random_map``: ``transform`` gets a
+    ``np.random.Generator``, so existing transformations written for plain
+    Grain can be used as they are. Use ``random_map_with_key`` for a
+    transformation that takes a PyTorch PRNG key instead.
 
     Args:
-      transform: Unused.
-      seed: Unused.
+      transform: A ``RandomMap`` or a callable ``fn(element, rng)``.
+      seed: An optional seed. Defaults to the seed derived from
+        ``ds.seed(...)``.
 
-    Raises:
-      NotImplementedError: Always.
+    Returns:
+      An ``IterDataset`` containing the transformed elements.
     """
-    del transform, seed  # Unused.
-    raise NotImplementedError(_RANDOM_MAP_NOT_SUPPORTED_MESSAGE)
+    return IterDataset(self._inner.random_map(transform, seed=seed))
 
   def random_map_with_key(
       self,

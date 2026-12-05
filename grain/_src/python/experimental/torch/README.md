@@ -48,10 +48,8 @@ document calls plain Grain. They behave the same except for the following:
 
 *   `random_map_with_key` wraps a plain callable `fn(element, key)` in
     `TorchRandomMapWithKey` instead of `JaxRandomMapWithKey`, so `key` is a
-    PyTorch PRNG key.
-*   `random_map` and `RandomMap` transformations are not supported, because they
-    pass a NumPy random number generator to the transformation. Use
-    `random_map_with_key` instead.
+    PyTorch PRNG key. `random_map` passes a NumPy random number generator, as
+    in plain Grain.
 *   `batch` collates with `torch.utils.data.default_collate` by default, so
     batches are `torch.Tensor`s. It also collates the types registered with
     `torch.utils._pytree`, such as dataclasses registered with

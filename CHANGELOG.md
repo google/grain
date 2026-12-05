@@ -30,7 +30,7 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
       to them.
     - `MapDataset`, `IterDataset` and `DatasetIterator`, which provide the
       Dataset API with PyTorch defaults: `random_map_with_key` passes PyTorch
-      keys, `random_map` is not supported because it passes a NumPy generator,
+      keys, `random_map` passes a NumPy generator as in plain Grain,
       `batch` uses `torch.utils.data.default_collate`, `mp_prefetch`
       applies the behavior above, and iterators implement `state_dict` and
       `load_state_dict` for `torch.distributed.checkpoint`.

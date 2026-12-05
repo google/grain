@@ -132,23 +132,37 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
     self.assertIsInstance(torch_ds, grain_torch.MapDataset)
     self.assertEqual(list(torch_ds), list(plain_ds))
 
-  def test_random_map_raises_not_implemented_error(self):
-    map_ds = grain_torch.MapDataset.range(4)
-    iter_ds = grain_torch.MapDataset.range(4).to_iter_dataset()
+  def test_random_map_matches_plain_grain_exactly(self):
+    def add_random_int(x, rng):
+      return x + int(rng.integers(0, 100))
 
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      map_ds.random_map(lambda x, rng: x + int(rng.integers(0, 100)))
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      iter_ds.random_map(lambda x, rng: x + int(rng.integers(0, 100)))
+    plain_ds = grain.MapDataset.range(8).seed(42)
+    torch_ds = grain_torch.MapDataset.range(8).seed(42)
 
-  def test_apply_random_map_raises_not_implemented_error(self):
-    map_ds = grain_torch.MapDataset.range(4)
-    iter_ds = grain_torch.MapDataset.range(4).to_iter_dataset()
+    map_ds = torch_ds.random_map(add_random_int)
+    iter_ds = torch_ds.to_iter_dataset().random_map(add_random_int, seed=7)
 
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      map_ds.apply(_AddRandomInt())
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      iter_ds.apply(_AddRandomInt())
+    self.assertIsInstance(map_ds, grain_torch.MapDataset)
+    self.assertEqual(list(map_ds), list(plain_ds.random_map(add_random_int)))
+    self.assertIsInstance(iter_ds, grain_torch.IterDataset)
+    self.assertEqual(
+        list(iter_ds),
+        list(plain_ds.to_iter_dataset().random_map(add_random_int, seed=7)),
+    )
+
+  def test_apply_random_map_matches_plain_grain_exactly(self):
+    plain_ds = grain.MapDataset.range(8).seed(42)
+    torch_ds = grain_torch.MapDataset.range(8).seed(42)
+
+    map_ds = torch_ds.apply(_AddRandomInt())
+    iter_ds = torch_ds.to_iter_dataset().apply(_AddRandomInt())
+
+    self.assertIsInstance(map_ds, grain_torch.MapDataset)
+    self.assertEqual(list(map_ds), list(plain_ds.apply(_AddRandomInt())))
+    self.assertIsInstance(iter_ds, grain_torch.IterDataset)
+    self.assertEqual(
+        list(iter_ds), list(plain_ds.to_iter_dataset().apply(_AddRandomInt()))
+    )
 
   def test_pipe_function_gets_pytorch_defaults(self):
     map_ds = grain_torch.MapDataset.range(4).pipe(lambda ds: ds.batch(2))
@@ -162,12 +176,6 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
     self.assertIsInstance(map_ds[0], torch_lib.Tensor)
     self.assertIsInstance(iter_ds, grain_torch.IterDataset)
     self.assertIsInstance(next(iter(iter_ds)), torch_lib.Tensor)
-
-  def test_pipe_function_cannot_use_random_map(self):
-    torch_ds = grain_torch.MapDataset.range(4)
-
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      torch_ds.pipe(lambda ds: ds.random_map(lambda x, rng: x, seed=1))
 
   def test_pipe_dataset_class_matches_plain_grain_exactly(self):
     # The last `shuffle` derives its seed from `seed(42)` through the dataset
