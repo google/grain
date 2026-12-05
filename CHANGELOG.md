@@ -51,6 +51,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 * Deprecations:
 
 * Bug fixes:
+  * Fixed `ElasticIterator.close()` not closing the underlying iterator because
+    it checked for `"_base_iterator"` instead of the cached property
+    `"base_iterator"`.
   * Fixes exception and traceback reference cycles in
     `ThreadPrefetchDatasetIterator`, `ProcessPrefetchDatasetIterator`, and
     `reconstruct_traceback` so exhausted and errored iterators (and their

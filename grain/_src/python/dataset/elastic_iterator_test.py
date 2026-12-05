@@ -319,6 +319,38 @@ class ElasticMapDatasetTest(parameterized.TestCase):
     ):
       it.set_shard_states({})
 
+  @parameterized.named_parameters(
+      dict(testcase_name="single_process", multiprocessing_options=None),
+      dict(
+          testcase_name="multiprocess",
+          multiprocessing_options=options.MultiprocessingOptions(num_workers=2),
+      ),
+  )
+  def test_close_closes_underlying_iterator(self, multiprocessing_options):
+    ds = dataset.MapDataset.range(100)
+    it = elastic_iterator.ElasticIterator(
+        ds,
+        global_batch_size=4,
+        shard_options=sharding.NoSharding(),
+        multiprocessing_options=multiprocessing_options,
+    )
+    _ = next(it)
+    with mock.patch.object(
+        it.base_iterator, "close", wraps=it.base_iterator.close
+    ) as mock_close:
+      it.close()
+      mock_close.assert_called_once()
+    # Calling close() a second time should be safe.
+    it.close()
+    with self.assertRaisesRegex(ValueError, "closed"):
+      next(it)
+
+  def test_close_before_iteration_does_not_create_base_iterator(self):
+    ds = dataset.MapDataset.range(10)
+    it = elastic_iterator.ElasticIterator(ds, 2, sharding.NoSharding())
+    it.close()
+    self.assertNotIn("base_iterator", it.__dict__)
+
 
 class ElasticIterDatasetTest(parameterized.TestCase):
 
@@ -812,6 +844,23 @@ class ElasticIterDatasetTest(parameterized.TestCase):
     self._restore_elastic_iterators(temp_dir.full_path, new_elastic_iterators)
     actual_elements.extend(self._consume_remaining(new_elastic_iterators))
     self._flatten_and_assert_equal(actual_elements, all_elements)
+
+  def test_close_closes_underlying_iterator(self):
+    ds = self._create_mixed_datasource()
+    it = elastic_iterator.ElasticIterator(
+        ds,
+        global_batch_size=10,
+        shard_options=sharding.NoSharding(),
+    )
+    _ = next(it)
+    with mock.patch.object(
+        it.base_iterator, "close", wraps=it.base_iterator.close
+    ) as mock_close:
+      it.close()
+      mock_close.assert_called_once()
+    self.assertTrue(it.base_iterator._closed)
+    # Calling close() a second time should be safe.
+    it.close()
 
 
 if __name__ == "__main__":
