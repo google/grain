@@ -42,6 +42,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     - `batch` also collates the types registered with
       `torch.utils._pytree`, such as dataclasses registered with
       `register_dataclass`, into a batch of the same type.
+    - `mp_prefetch` passes the instances of classes defined in `__main__`
+      with `cloudpickle`, and raises a `pickle.PicklingError` for an
+      element that cannot be pickled, instead of silently dropping it.
 
 * Breaking changes:
 

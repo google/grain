@@ -59,7 +59,8 @@ document calls plain Grain. They behave the same except for the following:
 *   `mp_prefetch` limits each worker process to
     `MultiprocessingOptions.worker_intra_op_threads` PyTorch intra-op threads (1
     by default). It also passes CPU tensors between processes through Grain's
-    shared memory, so `DatasetOptions.min_shm_size` applies to them.
+    shared memory, so `DatasetOptions.min_shm_size` applies to them, and it
+    passes the instances of classes defined in `__main__` with `cloudpickle`.
 *   `IterDataset` has a `with_options` method, the method form of
     `grain.experimental.WithOptionsIterDataset`.
 *   `MapDataset.from_dataset` and `IterDataset.from_dataset` give the PyTorch
@@ -112,6 +113,16 @@ These modules have no public names:
     shares its memory, and it rebuilds the tensor from the array in the main
     process. A tensor that cannot be passed this way, such as one that requires
     gradients, is pickled.
+*   **Pickling elements.** The workers pass their elements to the main process
+    through a `multiprocessing.Queue`, which drops an element that it fails to
+    pickle without raising an error. The worker therefore pickles each element
+    itself, after Grain's `copy_to_shm` moved its arrays to shared memory, so an
+    element that cannot be pickled raises an error instead of being dropped. It
+    uses `cloudpickle`, which pickles classes defined in `__main__` by value,
+    without the reducers that PyTorch registers for `multiprocessing`: they pass
+    tensors as file descriptors that the main process fetches from the worker,
+    which may have exited by then. The tensors that are not moved to shared
+    memory, e.g. in a dataclass, are copied.
 *   **Checkpoints.** When it saves, `torch.distributed.checkpoint` keeps a
     single copy of each non-tensor value of a state dictionary across ranks.
     `IteratorCheckpointWrapper` therefore stores the state of each rank under a

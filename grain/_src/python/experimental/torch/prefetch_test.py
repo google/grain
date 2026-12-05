@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+from multiprocessing import shared_memory
 import os
 import pickle
+import threading
 from typing import Any
 from unittest import mock
 
@@ -53,8 +56,24 @@ if torch_lib is not None:
       return obj
 
 
+def _local_holder(tensor: Any) -> Any:
+  """Returns `tensor` in an instance of a class that `pickle` cannot pickle."""
+
+  @dataclasses.dataclass
+  class Holder:  # A local class, which is pickled by value.
+    tensor: Any
+
+  return Holder(tensor)
+
+
 def _worker_num_threads(_: int) -> int:
   return torch_lib.get_num_threads()
+
+
+@dataclasses.dataclass
+class _MainSample:
+  img: Any
+  label: int
 
 
 def _set_four_threads(worker_index: int, worker_count: int) -> None:
@@ -276,6 +295,158 @@ class TorchPrefetchIpcTest(parameterized.TestCase):
     for i, item in enumerate(results):
       self.assertEqual(item["tensor"].sample_id, i)
       self.assertIsInstance(item["buffer"], torch_lib.nn.Buffer)
+
+  def _round_trip(self, element: Any, min_shm_size: int = 0) -> Any:
+    """Pickles `element` as a worker does and unpickles it as the main does."""
+    pickled = torch_prefetch._pickle_element(element, min_shm_size)  # pylint: disable=protected-access
+    # Grain's queue and `open_from_shm` do this between the two processes.
+    pickled = shared_memory_array.open_from_shm(
+        pickle.loads(pickle.dumps(pickled))  # pylint: disable=g-unsafe-pickle-load
+    )
+    return torch_prefetch._unpickle_element(pickled)  # pylint: disable=protected-access
+
+  def test_pickle_element_round_trips_through_shared_memory(self):
+    element = {"array": np.arange(3), "label": 1}
+
+    pickled = torch_prefetch._pickle_element(element, min_shm_size=0)  # pylint: disable=protected-access
+    self.assertLen(pickled.shm, 1)
+    shared_memory_array.unlink_shm(pickled)
+    unpickled = self._round_trip(element)
+
+    self.assertIsInstance(
+        unpickled["array"], shared_memory_array.SharedMemoryArray
+    )
+    np.testing.assert_array_equal(unpickled["array"], element["array"])
+    self.assertEqual(unpickled["label"], 1)
+
+  def test_pickle_element_keeps_arrays_below_min_shm_size_inline(self):
+    element = {"array": np.arange(3)}
+
+    pickled = torch_prefetch._pickle_element(element, min_shm_size=1 << 20)  # pylint: disable=protected-access
+    unpickled = self._round_trip(element, min_shm_size=1 << 20)
+
+    self.assertEmpty(pickled.shm)
+    self.assertNotIsInstance(
+        unpickled["array"], shared_memory_array.SharedMemoryArray
+    )
+    np.testing.assert_array_equal(unpickled["array"], element["array"])
+
+  def test_pickle_element_pickles_local_classes_by_value(self):
+    class Local:  # `pickle` cannot pickle the instances of a local class.
+
+      def __init__(self, value: int):
+        self.value = value
+
+    unpickled = self._round_trip(Local(3))
+
+    self.assertIsInstance(unpickled, Local)
+    self.assertEqual(unpickled.value, 3)
+
+  def test_pickle_element_raises_on_unpicklable_element(self):
+    with self.assertRaisesRegex(pickle.PicklingError, "cannot be pickled"):
+      torch_prefetch._pickle_element({"lock": threading.Lock()}, 0)  # pylint: disable=protected-access
+
+  def test_pickle_element_raises_on_objects_in_object_arrays(self):
+    # `copy_to_shm` does not move arrays of Python objects to shared memory, so
+    # their objects are pickled.
+    objects = np.empty(1, dtype=object)
+    objects[0] = threading.Lock()
+
+    with self.assertRaisesRegex(pickle.PicklingError, "cannot be pickled"):
+      torch_prefetch._pickle_element(  # pylint: disable=protected-access
+          {"objects": objects, "numbers": np.arange(3)}, 0
+      )
+
+  def test_pickle_element_unlinks_shared_memory_when_it_raises(self):
+    copied = []
+    original_copy_to_shm = shared_memory_array.copy_to_shm
+
+    def copy_to_shm(*args, **kwargs):
+      copied.append(original_copy_to_shm(*args, **kwargs))
+      return copied[-1]
+
+    with mock.patch.object(shared_memory_array, "copy_to_shm", copy_to_shm):
+      with self.assertRaisesRegex(pickle.PicklingError, "cannot be pickled"):
+        torch_prefetch._pickle_element(  # pylint: disable=protected-access
+            {"array": np.zeros(1024), "lock": threading.Lock()}, 0
+        )
+
+    metadata = copied[0]["array"]
+    self.assertIsInstance(
+        metadata, shared_memory_array.SharedMemoryArrayMetadata
+    )
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(metadata.name)
+
+  @parameterized.named_parameters(
+      ("in_dict", lambda t: {"tensor": t}),
+      # A dataclass is a leaf for `tree_lib`, so `_encode_leaf` does not see its
+      # tensors, and a local class is pickled by value.
+      ("in_local_class", _local_holder),
+  )
+  def test_pickle_element_raises_for_non_leaf_tensor_that_requires_grad(
+      self, make_element
+  ):
+    # Like `multiprocessing`, `_pickle_element` refuses to pass such a tensor,
+    # instead of dropping its `grad_fn`.
+    tensor = torch_lib.ones(2, requires_grad=True) * 2
+
+    with self.assertRaisesRegex(pickle.PicklingError, "requires_grad"):
+      torch_prefetch._pickle_element(make_element(tensor), 0)  # pylint: disable=protected-access
+
+  def test_pickle_element_copies_tensors_that_are_not_encoded(self):
+    # PyTorch's `multiprocessing` reducers would pass the tensor as a file
+    # descriptor that the main process fetches from the worker, which may have
+    # exited by then. The tensor is copied instead.
+    tensor = torch_lib.arange(3)
+
+    pickled = torch_prefetch._pickle_element(_local_holder(tensor), 0)  # pylint: disable=protected-access
+    unpickled = torch_prefetch._unpickle_element(pickled)  # pylint: disable=protected-access
+
+    self.assertEqual(pickled.shm, ())
+    self.assertEqual(unpickled.tensor.tolist(), [0, 1, 2])
+    self.assertNotEqual(
+        unpickled.tensor.untyped_storage().data_ptr(),
+        tensor.untyped_storage().data_ptr(),
+    )
+
+  def test_unpicklable_element_raises_through_mp_prefetch(self):
+    # The queue between a worker and the main process used to drop such an
+    # element without an error, so the iterator ended early.
+    ds = (
+        dataset.MapDataset.range(4)
+        .map(lambda i: {"lock": threading.Lock(), "index": i})
+        .to_iter_dataset()
+        .pipe(
+            torch_prefetch.multiprocess_prefetch,
+            torch_options.MultiprocessingOptions(num_workers=2),
+        )
+    )
+
+    with self.assertRaisesRegex(pickle.PicklingError, "cannot be pickled"):
+      list(ds)
+
+  def test_class_defined_in_main_through_mp_prefetch(self):
+    # The test runs as `__main__`, like a training script. The workers get
+    # `_MainSample` from `cloudpickle` with the dataset, and `pickle` cannot
+    # pickle its instances in the workers.
+    self.assertEqual(_MainSample.__module__, "__main__")
+    ds = (
+        dataset.MapDataset.range(4)
+        .map(lambda i: _MainSample(torch_lib.full((2,), i), i))
+        .to_iter_dataset()
+        .pipe(
+            torch_prefetch.multiprocess_prefetch,
+            torch_options.MultiprocessingOptions(num_workers=2),
+        )
+    )
+    results = list(ds)
+
+    self.assertLen(results, 4)
+    for i, sample in enumerate(results):
+      self.assertIsInstance(sample, _MainSample)
+      self.assertEqual(sample.img.tolist(), [i, i])
+      self.assertEqual(sample.label, i)
 
   def test_special_shapes_non_contiguous_neg_and_conj(self):
     def make_special(i: int) -> dict[str, Any]:
