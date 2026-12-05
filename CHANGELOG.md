@@ -45,6 +45,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     - `mp_prefetch` passes the instances of classes defined in `__main__`
       with `cloudpickle`, and raises a `pickle.PicklingError` for an
       element that cannot be pickled, instead of silently dropping it.
+    - `device_put`, the PyTorch counterpart of
+      `grain.experimental.device_put`, which prefetches elements and copies
+      their tensors to a PyTorch device, on a side CUDA stream for GPUs.
 
 * Breaking changes:
 
@@ -80,6 +83,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     (`MapDataset.batch`, `ElasticIterator`) when those operations are
     constructed, so the operations no longer need to know every unsupported
     dataset class, including ones outside core Grain.
+  * Fixed the execution statistics (`STAGE_TIMING`, `grain_py_debug_mode`)
+    raising `TypeError` for elements with arrays that cannot be converted to
+    NumPy arrays, such as PyTorch tensors on a GPU. Their shape is read from
+    their `shape` attribute instead.
 
 ## Grain 0.2.19 (November 13, 2026)
 

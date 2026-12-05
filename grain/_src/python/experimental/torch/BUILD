@@ -76,3 +76,13 @@ py_library(
         "//grain/_src/python/dataset:stats",
     ],
 )
+
+py_library(
+    name = "device_put",
+    srcs = ["device_put.py"],
+    srcs_version = "PY3",
+    deps = [
+        ":dataset",
+        "//grain/_src/python/dataset",
+    ],
+)

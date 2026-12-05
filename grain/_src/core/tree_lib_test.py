@@ -187,6 +187,22 @@ class TreeTest(parameterized.TestCase):
         {"B": "list<ndarray>[unknown shape]", "C": "list<>[0]"},
     )
 
+  def test_spec_like_with_array_not_convertible_to_numpy(self):
+
+    class DeviceArray:
+
+      def __init__(self, shape=None):
+        if shape is not None:
+          self.shape = shape
+
+      def __array__(self, dtype=None, copy=None):
+        raise TypeError("Cannot convert a device array to NumPy.")
+
+    self.assertEqual(
+        tree_lib.spec_like({"A": DeviceArray((2, 3)), "B": DeviceArray()}),
+        {"A": "DeviceArray[2, 3]", "B": "DeviceArray[unknown shape]"},
+    )
+
   def test_spec_like_with_attrs(self):
     self.assertIn(
         tree_lib.spec_like(MyAttrs(d=1, e="v2")),
