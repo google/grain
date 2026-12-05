@@ -308,6 +308,13 @@ def spec_like(structure):
       return list(np.asarray(obj).shape)
     except ValueError:
       return "[unknown shape]"
+    except TypeError:
+      # Arrays that cannot be converted to NumPy arrays, such as PyTorch tensors
+      # on an accelerator, raise `TypeError`.
+      try:
+        return list(obj.shape)
+      except (AttributeError, TypeError):
+        return "[unknown shape]"
 
   return map_structure(
       lambda x: f"{_type(x)}{_shape(x)}",

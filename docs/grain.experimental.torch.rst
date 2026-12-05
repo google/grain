@@ -35,6 +35,8 @@ List of Members
 
 .. autofunction:: mp_prefetch
 
+.. autofunction:: device_put
+
 .. autofunction:: get_process_index_and_count
 
 .. autoclass:: IteratorCheckpointWrapper

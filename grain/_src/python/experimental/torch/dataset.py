@@ -18,8 +18,10 @@ from __future__ import annotations
 import builtins
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+from multiprocessing import util as multiprocessing_util
 from typing import Any, Never, NoReturn, TypeVar, overload
 import warnings
+import weakref
 
 from grain._src.core import transforms
 from grain._src.python import options as grain_options
@@ -33,6 +35,18 @@ from grain._src.python.experimental.torch import random_map as torch_random_map
 
 T = TypeVar("T")
 S = TypeVar("S")
+
+# `multiprocessing.util.Finalize` runs the finalizers of the highest priority
+# first at exit. The `mp_prefetch` iterators of Grain stop their workers at
+# priority 20, so a pipeline is closed before them.
+_CLOSE_AT_EXIT_PRIORITY = 30
+
+
+def _close_if_alive(iterator_ref: weakref.ReferenceType[Any]) -> None:
+  """Closes the iterator that ``iterator_ref`` refers to, if it is alive."""
+  iterator = iterator_ref()
+  if iterator is not None:
+    iterator.close()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -301,6 +315,25 @@ class DatasetIterator(dataset.DatasetIterator[T]):
           f" {type(parent).__name__}."
       )
     super().__init__(parent)
+    # An iterator that is still referenced at interpreter exit, such as one in a
+    # global variable of a training script that stopped iterating early, is not
+    # garbage-collected in time to release its resources: the elements that the
+    # pipeline buffered keep their shared memory, which the resource tracker
+    # then reports as leaked. Close the whole pipeline at exit instead, before
+    # the `mp_prefetch` iterators stop their workers (`exitpriority=20`).
+    # TODO: Closing at exit does not release all of it:
+    # `SharedMemoryArray` queues the unlinks of the closed elements in a thread
+    # pool that is terminated at exit, which drops the unlinks that have not run
+    # yet, and the elements that the caller still holds are only deleted at
+    # interpreter finalization, where `SharedMemoryArray.__del__` fails.
+    # cl/1036733631 and cl/1036733629 fix both in `SharedMemoryArray` for all
+    # Grain pipelines; remove this finalizer if it is redundant once they land.
+    self._close_at_exit = multiprocessing_util.Finalize(
+        self,
+        _close_if_alive,
+        args=(weakref.ref(self),),
+        exitpriority=_CLOSE_AT_EXIT_PRIORITY,
+    )
 
   def __next__(self) -> T:
     self._assert_not_closed()
