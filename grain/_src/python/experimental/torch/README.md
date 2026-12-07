@@ -57,8 +57,10 @@ document calls plain Grain. They behave the same except for the following:
 *   `mp_prefetch` limits each worker process to
     `MultiprocessingOptions.worker_intra_op_threads` PyTorch intra-op threads (1
     by default). It also passes CPU tensors between processes through Grain's
-    shared memory, so `DatasetOptions.min_shm_size` applies to them, and it
-    passes the instances of classes defined in `__main__` with `cloudpickle`.
+    shared memory, so `DatasetOptions.min_shm_size` applies to them. Like
+    `multiprocessing`, it raises a `pickle.PicklingError` for an element with a
+    non-leaf tensor that requires grad, which plain Grain passes without its
+    `grad_fn`.
 *   `IterDataset` has a `with_options` method, the method form of
     `grain.experimental.WithOptionsIterDataset`.
 *   Grain's packing datasets, `grain.experimental.FirstFitPackIterDataset`,
@@ -130,16 +132,17 @@ These modules have no public names:
     shares its memory, and it rebuilds the tensor from the array in the main
     process. A tensor that cannot be passed this way, such as one that requires
     gradients, is pickled.
-*   **Pickling elements.** The workers pass their elements to the main process
-    through a `multiprocessing.Queue`, which drops an element that it fails to
-    pickle without raising an error. The worker therefore pickles each element
-    itself, after Grain's `copy_to_shm` moved its arrays to shared memory, so an
-    element that cannot be pickled raises an error instead of being dropped. It
-    uses `cloudpickle`, which pickles classes defined in `__main__` by value,
-    without the reducers that PyTorch registers for `multiprocessing`: they pass
-    tensors as file descriptors that the main process fetches from the worker,
-    which may have exited by then. The tensors that are not moved to shared
-    memory, e.g. in a dataclass, are copied.
+*   **Tensors with an autograd history.** Grain's `mp_prefetch` pickles what it
+    does not move to shared memory with `cloudpickle`, which pickles a non-leaf
+    tensor that requires grad without its `grad_fn`. To raise an error instead,
+    as `multiprocessing` does, the worker first pickles each element with the
+    same pickler plus this check, and discards the result. Pickling finds the
+    tensors wherever they are pickled from, e.g. the attributes of an object or
+    the closure of a function. The check skips the data of arrays and the
+    storages of tensors instead of copying them, but it pickles the rest of the
+    element a second time. It does not check what a subclass of `np.ndarray`
+    adds to its pickle, and PyTorch still copies a tensor on a device without
+    storage, such as XLA, when the check pickles it.
 *   **Checkpoints.** When it saves, `torch.distributed.checkpoint` keeps a
     single copy of each non-tensor value of a state dictionary across ranks.
     `IteratorCheckpointWrapper` therefore stores the state of each rank under a

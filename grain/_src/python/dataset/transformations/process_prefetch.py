@@ -21,9 +21,10 @@ from multiprocessing import queues
 from multiprocessing import sharedctypes
 from multiprocessing import synchronize
 from multiprocessing import util
+import pickle
 import queue
 import time
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 import weakref
 
 from absl import flags
@@ -31,6 +32,7 @@ from absl import logging
 import cloudpickle
 from grain._src.core import profiler
 from grain._src.core import traceback_util
+from grain._src.core import tree_lib
 from grain._src.core.config import config  # pylint: disable=g-importing-member
 import multiprocessing as mp
 from grain._src.python import grain_logging
@@ -126,6 +128,123 @@ def _serialize_dataset(ds: dataset.IterDataset) -> bytes:
     # If somehow we cannot find the dataset that is causing the pickle
     # issues, just raise the original error
     raise e
+
+
+def _shm_metadata(
+    element: Any,
+) -> tuple[shared_memory_array.SharedMemoryArrayMetadata, ...]:
+  """Returns the shared memory metadata in `element`, without duplicates."""
+  metadata: dict[str, shared_memory_array.SharedMemoryArrayMetadata] = {}
+  for leaf in tree_lib.flatten(element):
+    if isinstance(leaf, shared_memory_array.SharedMemoryArrayMetadata):
+      metadata.setdefault(leaf.name, leaf)
+  return tuple(metadata.values())
+
+
+class _PickledElement(NamedTuple):
+  """A worker's element, pickled synchronously in the worker.
+
+  `multiprocessing.Queue` pickles items asynchronously in a background feeder
+  thread and drops any item that fails to pickle without raising an error.
+  Pickling each element in the worker after moving its arrays to shared memory
+  ensures that unpicklable elements raise `pickle.PicklingError` (which is
+  propagated to the main process) and that `__main__` classes are serialized by
+  value with `cloudpickle` (without `ForkingPickler._extra_reducers`, which can
+  share resources via file descriptors that race with worker exit).
+
+  The shared memory metadata is also listed outside `data` so that Grain's
+  `unlink_shm` can clean it up if the queued element is drained or discarded
+  without unpickling `data`.
+
+  Attributes:
+    data: The element pickled with `cloudpickle`, with its shared-memory arrays
+      represented as `SharedMemoryArrayMetadata`.
+    shm: Deduplicated `SharedMemoryArrayMetadata` leaves from `data`, exposed
+      outside `data` for `unlink_shm`.
+  """
+
+  data: bytes
+  shm: tuple[shared_memory_array.SharedMemoryArrayMetadata, ...]
+
+
+def _pickle_element(element: Any, min_shm_size: int) -> _PickledElement:
+  """Moves eligible arrays of `element` to shared memory and pickles it.
+
+  Args:
+    element: The element produced by the worker iterator.
+    min_shm_size: Minimum array size in bytes to move to shared memory.
+
+  Returns:
+    The pickled element with shared-memory metadata exposed alongside `data`.
+
+  Raises:
+    pickle.PicklingError: If `element` cannot be pickled. Any shared memory
+      allocated for it is unlinked before raising.
+  """
+  element = shared_memory_array.copy_to_shm(element, min_size=min_shm_size)
+  shm = _shm_metadata(element)
+  try:
+    data = cloudpickle.dumps(element, protocol=pickle.HIGHEST_PROTOCOL)
+  except Exception as e:
+    shared_memory_array.unlink_shm(shm)
+    raise pickle.PicklingError(
+        "`mp_prefetch` cannot pass an element of type"
+        f" `{type(element).__name__}` from a worker process to the main"
+        f" process, because it cannot be pickled: {e!r}"
+    ) from e
+  return _PickledElement(data=data, shm=shm)
+
+
+def _unpickle_element(element: _PickledElement) -> Any:
+  """Unpickles `element` and opens its shared-memory arrays.
+
+  Args:
+    element: The pickled element that a worker sent.
+
+  Returns:
+    The element, with its shared-memory arrays opened. Each segment is unlinked
+    when the first array that was opened from it is deleted.
+
+  Raises:
+    Exception: If `element` cannot be unpickled or its shared memory cannot be
+      opened. Its shared memory is unlinked before raising.
+  """
+  # Names of the segments that an opened array unlinks when it is deleted.
+  owned: set[str] = set()
+
+  def open_array(leaf: Any) -> Any:
+    if isinstance(leaf, shared_memory_array.SharedMemoryArrayMetadata):
+      arr = shared_memory_array.SharedMemoryArray.from_metadata(leaf)
+      if leaf.name not in owned:
+        arr.unlink_on_del()
+        owned.add(leaf.name)
+      return arr
+    return leaf
+
+  try:
+    # `data` comes from a worker process of the same pipeline, through the
+    # queue that would unpickle it anyway.
+    unpickled = pickle.loads(element.data)  # pylint: disable=g-unsafe-pickle-load
+    if not element.shm:
+      return unpickled
+    return tree_lib.map_structure(open_array, unpickled)
+  except BaseException:
+    # The caller does not get the element, so nothing else would unlink the
+    # segments that no opened array owns.
+    for metadata in element.shm:
+      if metadata.name in owned:
+        continue
+      try:
+        metadata.close_and_unlink_shm()
+      except FileNotFoundError:
+        pass  # Already unlinked.
+      except Exception:  # pylint: disable=broad-except
+        # Keep going, and raise the error that made unpickling fail.
+        logging.exception(
+            "Failed to unlink shared memory of an element that could not be"
+            " unpickled."
+        )
+    raise
 
 
 def _clear_queue_and_maybe_unlink_shm(q: queues.Queue[Any]) -> int:
@@ -286,6 +405,12 @@ def _put_dataset_elements_in_buffer(
         continue
       try:
         element = next(it)
+        # If the node is prefetch, we already record the bytes produced in its
+        # __next__ method.
+        if not it._stats._config.is_prefetch:  # pylint: disable=protected-access
+          it._stats.record_bytes_produced(element)  # pylint: disable=protected-access
+        if element is not None:
+          element = _pickle_element(element, min_shm_size=min_shm_size)
       except Exception as e:  # pylint: disable=broad-except
         grain_queue.add_element_to_queue(
             (
@@ -303,11 +428,6 @@ def _put_dataset_elements_in_buffer(
 
         parent_exhausted = True
         continue
-      element = shared_memory_array.copy_to_shm(element, min_size=min_shm_size)
-      # If the node is prefetch, we already record the bytes produced in it's
-      # __next__ method.
-      if not it._stats._config.is_prefetch:  # pylint: disable=protected-access
-        it._stats.record_bytes_produced(element)  # pylint: disable=protected-access
       if next_index is not None:
         next_index += 1
       if not grain_queue.add_element_to_queue(
@@ -393,7 +513,7 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
     )
     self._buffer: queues.Queue[
         tuple[
-            T,
+            Any,
             StateT | None,
             int | None,
             Exception | None,
@@ -569,8 +689,9 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
       self._state = state
       self._next_index = next_index
     with self._stats.record_self_time(offset_ns=timer.value()):
-      element = self._stats.record_bytes_produced(element)
-      return shared_memory_array.open_from_shm(element)
+      if isinstance(element, _PickledElement):
+        element = _unpickle_element(element)
+      return self._stats.record_bytes_produced(element)
 
   def close(self):
     """Stops the iterator. No further calls to the iterator are expected."""
