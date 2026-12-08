@@ -45,6 +45,11 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     - `mp_prefetch` passes the instances of classes defined in `__main__`
       with `cloudpickle`, and raises a `pickle.PicklingError` for an
       element that cannot be pickled, instead of silently dropping it.
+    - `mp_prefetch` and the element spec of `batch` traverse the types
+      registered with `torch.utils._pytree`, such as dataclasses registered
+      with `register_dataclass`, which Grain's own traversal treats as leaves:
+      `mp_prefetch` passes their tensors and arrays through shared memory
+      instead of copying them, also for classes defined in `__main__`.
     - `device_put`, the PyTorch counterpart of
       `grain.experimental.device_put`, which prefetches elements and copies
       their tensors to a PyTorch device, on a side CUDA stream for GPUs.

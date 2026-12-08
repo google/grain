@@ -20,16 +20,27 @@ module puts Grain's `mp_prefetch` between two datasets. They follow the pattern
 of `copy_to_shm` and `open_from_shm`, a leaf function applied with
 `tree_lib.map_structure`:
 
-1. In the worker, `_encode_leaf` replaces each tensor with an `_IpcTensor`: the
-   NumPy array that shares the tensor's memory (`torch.Tensor.numpy`) and the
-   metadata to rebuild the tensor.
+1. In the worker, `_encode_element` replaces each tensor with an `_IpcTensor`:
+   the NumPy array that shares the tensor's memory (`torch.Tensor.numpy`) and
+   the metadata to rebuild the tensor. It traverses the element with
+   `pytree.map_structure`, which also goes into the types registered with
+   `torch.utils._pytree`, such as dataclasses registered with
+   `register_dataclass`, and replaces each of their instances with a
+   `_TorchNode`: its children, which `tree_lib` traverses, and the tree spec to
+   rebuild it.
 2. Still in the worker, `_pickle_element` applies Grain's `copy_to_shm`, which
    moves the NumPy array to shared memory like any other array, and pickles the
    rest of the element with `cloudpickle`. An element that cannot be pickled
    raises an error there, instead of being dropped by the queue.
 3. In the main process, `_unpickle_element` unpickles the element with the
-   arrays that Grain opened from shared memory, and `_decode_leaf` turns each
-   `_IpcTensor` back into a tensor that shares its memory with the array.
+   arrays that Grain opened from shared memory, and `_decode_element` turns
+   each `_IpcTensor` back into a tensor that shares its memory with the array,
+   and each `_TorchNode` back into an instance of its registered type.
+
+The workers get the pytree registrations of the classes that `cloudpickle`
+pickles by value, such as those defined in `__main__`, with the pipeline
+(`_TorchIpcEncodeIterDataset.__getstate__`): they get such classes from
+`cloudpickle` as other objects, which are not registered.
 
 TODO: Support `torch.Tensor` leaves in `copy_to_shm` and
 `open_from_shm`, and remove `_IpcTensor` and the encode/decode datasets below.
@@ -53,6 +64,7 @@ from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
 from grain._src.python.dataset import stats as dataset_stats
 from grain._src.python.experimental.torch import options as torch_options
+from grain._src.python.experimental.torch import pytree as torch_pytree
 from grain._src.python.ipc import shared_memory_array
 import numpy as np
 
@@ -203,8 +215,42 @@ def _decode_leaf(x: Any) -> Any:
   return tensor
 
 
-def _is_ipc_tensor(x: Any) -> bool:
-  return type(x) is _IpcTensor  # pylint: disable=unidiomatic-typecheck
+class _TorchNode(NamedTuple):
+  """An instance of a type registered with `torch.utils._pytree`, flattened.
+
+  `tree_lib`, and thus Grain's `copy_to_shm` and `open_from_shm`, treat such an
+  instance as a leaf. `_TorchNode` is a `NamedTuple` that they traverse into,
+  so that they find the arrays in `children`.
+
+  Attributes:
+    children: The children of the instance, encoded by `_encode_element`.
+    treespec: The `torch.utils._pytree.TreeSpec` that rebuilds the instance from
+      its children, with the type and the context, such as the names of the
+      fields of a dataclass. `tree_lib` treats it as a leaf.
+  """
+
+  children: list[Any]
+  treespec: Any
+
+
+def _encode_element(element: Any) -> Any:
+  """Encodes the CPU tensors of `element` and its registered pytree nodes."""
+  return torch_pytree.map_structure(_encode_leaf, element, rebuild=_TorchNode)
+
+
+def _is_encoded(x: Any) -> bool:
+  return type(x) is _IpcTensor or type(x) is _TorchNode  # pylint: disable=unidiomatic-typecheck
+
+
+def _decode(x: Any) -> Any:
+  if type(x) is _TorchNode:  # pylint: disable=unidiomatic-typecheck
+    return torch_pytree.unflatten(_decode_element(x.children), x.treespec)
+  return _decode_leaf(x)
+
+
+def _decode_element(element: Any) -> Any:
+  """Reverts `_encode_element` on an element from `_unpickle_element`."""
+  return tree_lib.map_structure(_decode, element, is_leaf=_is_encoded)
 
 
 class _ElementPickler(cloudpickle.CloudPickler):
@@ -223,7 +269,8 @@ class _ElementPickler(cloudpickle.CloudPickler):
   file descriptor that the main process fetches from the worker when it
   unpickles the tensor, and Grain's workers may exit before that, e.g. when
   they are exhausted. The tensors that `_encode_leaf` does not move to shared
-  memory, e.g. in a dataclass, are copied in `data` instead, as `pickle` does.
+  memory, e.g. in a class that is not registered with `torch.utils._pytree`,
+  are copied in `data` instead, as `pickle` does.
   As in `multiprocessing`, a non-leaf tensor that requires grad cannot be
   pickled, since the main process could not get its autograd graph.
   """
@@ -340,7 +387,7 @@ class _TorchIpcEncodeDatasetIterator(dataset.DatasetIterator[Any]):
       if element is None:
         return None
       return _pickle_element(
-          tree_lib.map_structure(_encode_leaf, element),
+          _encode_element(element),
           # `DatasetOptions` replaces the `_Default` values with their values.
           # pyrefly: ignore[bad-argument-type]
           min_shm_size=self._ctx.dataset_options.min_shm_size,
@@ -366,6 +413,19 @@ class _TorchIpcEncodeIterDataset(dataset.IterDataset[Any]):
   """Worker-side dataset forwarding slicing and shared-memory batching."""
 
   _MUTATES_ELEMENT_SPEC = False
+
+  def __getstate__(self) -> dict[str, Any]:
+    # `mp_prefetch` pickles the pipeline to the worker processes. The workers
+    # register the pytree types of the main process that they do not have, in
+    # `__setstate__`, before they iterate over the pipeline.
+    state = self.__dict__.copy()
+    state["_pytree_node_defs"] = torch_pytree.node_defs_to_forward()
+    return state
+
+  def __setstate__(self, state: dict[str, Any]) -> None:
+    state = dict(state)
+    torch_pytree.register_node_defs(state.pop("_pytree_node_defs", ()))
+    self.__dict__.update(state)
 
   def enable_shared_memory_output(self) -> None:
     if isinstance(self._parent, base.SupportsSharedMemoryOutput):
@@ -407,11 +467,7 @@ class _TorchIpcDecodeDatasetIterator(dataset.DatasetIterator[T]):
       if element is None:
         return None  # pyrefly: ignore[bad-return]
       return self._stats.record_output_spec(
-          tree_lib.map_structure(
-              _decode_leaf,
-              _unpickle_element(element),
-              is_leaf=_is_ipc_tensor,
-          )
+          _decode_element(_unpickle_element(element))
       )
 
   def get_state(self) -> dict[str, Any]:
@@ -487,6 +543,9 @@ def multiprocess_prefetch(
      ``SharedMemoryArray`` IPC as zero-copy NumPy views so
      ``DatasetOptions.min_shm_size`` applies uniformly to tensors and NumPy
      arrays while eliminating per-tensor file descriptors and shutdown errors.
+     The tensors in the types registered with ``torch.utils._pytree``, such as
+     dataclasses registered with ``register_dataclass``, are passed this way
+     too.
 
   Args:
     ds: Parent ``IterDataset`` to prefetch from.

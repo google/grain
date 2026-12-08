@@ -4,11 +4,22 @@ package(default_visibility = ["//grain:__subpackages__"])
 licenses(["notice"])
 
 py_library(
+    name = "pytree",
+    srcs = ["pytree.py"],
+    srcs_version = "PY3",
+    deps = [
+        "//grain/_src/core:tree_lib",
+        "@abseil-py//absl/logging",
+        "@pypi//cloudpickle:pkg",
+    ],
+)
+
+py_library(
     name = "batch",
     srcs = ["batch.py"],
     srcs_version = "PY3",
     deps = [
-        "//grain/_src/core:tree_lib",
+        ":pytree",
         "//grain/_src/python/dataset:base",
     ],
 )
@@ -50,6 +61,7 @@ py_library(
     srcs_version = "PY3",
     deps = [
         ":options",
+        ":pytree",
         "//grain/_src/core:tree_lib",
         "//grain/_src/python:options",
         "//grain/_src/python/dataset",

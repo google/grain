@@ -57,8 +57,10 @@ document calls plain Grain. They behave the same except for the following:
 *   `mp_prefetch` limits each worker process to
     `MultiprocessingOptions.worker_intra_op_threads` PyTorch intra-op threads (1
     by default). It also passes CPU tensors between processes through Grain's
-    shared memory, so `DatasetOptions.min_shm_size` applies to them, and it
-    passes the instances of classes defined in `__main__` with `cloudpickle`.
+    shared memory, so `DatasetOptions.min_shm_size` applies to them, including
+    the tensors and arrays in the types registered with `torch.utils._pytree`,
+    and it passes the instances of classes defined in `__main__` with
+    `cloudpickle`.
 *   `IterDataset` has a `with_options` method, the method form of
     `grain.experimental.WithOptionsIterDataset`.
 *   Grain's packing datasets, `grain.experimental.FirstFitPackIterDataset`,
@@ -104,6 +106,10 @@ These modules have no public names:
 *   `packing_utils.py`: the dataset that `IterDataset` builds on Grain's packing
     datasets to return their rows as tensors.
 *   `prefetch.py`: the implementation of `mp_prefetch`.
+*   `pytree.py`: `map_structure`, which traverses elements like Grain's
+    `tree_lib`, and also into the types registered with `torch.utils._pytree`
+    that `tree_lib` treats as leaves. `batch.py` and `prefetch.py` traverse
+    elements with it.
 
 ## Implementation notes
 
@@ -124,12 +130,28 @@ These modules have no public names:
     does not import `torch`. The modules import it inside the functions that
     need it, never at module level, and the libraries in `BUILD` do not depend
     on it.
+*   **PyTorch's pytree.** Grain's `tree_lib` traverses lists, tuples,
+    dictionaries and named tuples, and treats the types registered with
+    `torch.utils._pytree`, such as dataclasses registered with
+    `register_dataclass`, as leaves. Core Grain keeps that behavior, and the
+    facade picks PyTorch's pytree where it traverses elements: `pytree.py`
+    traverses with `tree_lib`, and into the registered types with
+    `torch.utils._pytree`. It leaves out the types that PyTorch registers
+    itself, such as `torch.return_types`, so that an element without
+    registered types is traversed by `tree_lib` alone, as in plain Grain.
 *   **Tensors in shared memory.** Grain's `mp_prefetch` moves NumPy arrays from
     the workers through shared memory and pickles everything else. In a worker,
     `prefetch.py` therefore replaces each CPU tensor with the NumPy array that
     shares its memory, and it rebuilds the tensor from the array in the main
     process. A tensor that cannot be passed this way, such as one that requires
-    gradients, is pickled.
+    gradients, is pickled. Grain's `copy_to_shm` and `open_from_shm` traverse
+    the element with `tree_lib`, so `prefetch.py` also replaces each instance
+    of a registered pytree type with a `NamedTuple` of its children and its
+    tree spec, which they traverse, and rebuilds the instance in the main
+    process. The workers get the pytree registrations of the classes that
+    `cloudpickle` pickles by value, such as those defined in `__main__`, with
+    the pipeline: a worker gets such a class from `cloudpickle` as another
+    class, which is not registered.
 *   **Pickling elements.** The workers pass their elements to the main process
     through a `multiprocessing.Queue`, which drops an element that it fails to
     pickle without raising an error. The worker therefore pickles each element
@@ -139,7 +161,8 @@ These modules have no public names:
     without the reducers that PyTorch registers for `multiprocessing`: they pass
     tensors as file descriptors that the main process fetches from the worker,
     which may have exited by then. The tensors that are not moved to shared
-    memory, e.g. in a dataclass, are copied.
+    memory, e.g. in a class that is not registered with `torch.utils._pytree`,
+    are copied.
 *   **Checkpoints.** When it saves, `torch.distributed.checkpoint` keeps a
     single copy of each non-tensor value of a state dictionary across ranks.
     `IteratorCheckpointWrapper` therefore stores the state of each rank under a

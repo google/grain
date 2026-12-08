@@ -271,6 +271,33 @@ class DefaultCollateTest(parameterized.TestCase):
         base.ShapeDtypeStruct(shape=(None, 3), dtype=np.float32),
     )
 
+  def test_output_spec_traverses_registered_types(self):
+    def spec(*shape: int) -> base.ShapeDtypeStruct:
+      return base.ShapeDtypeStruct(shape=shape, dtype=np.float32)
+
+    element_spec = {
+        "sample": _Sample(
+            img=spec(3), label=_Sample(img=(spec(), spec(2)), label=spec())
+        ),
+        "constant": _Constant(7),
+        "pair": _Pair(spec(1), spec()),
+    }
+
+    self.assertEqual(
+        torch_batch.default_collate.output_spec(
+            element_spec, batch_size=4, drop_remainder=True
+        ),
+        {
+            # A tuple is collated into a list in a registered type too.
+            "sample": _Sample(
+                img=spec(4, 3),
+                label=_Sample(img=[spec(4), spec(4, 2)], label=spec(4)),
+            ),
+            "constant": _Constant(7),
+            "pair": _Pair(spec(4, 1), spec(4)),
+        },
+    )
+
   def test_is_picklable(self):
     collate = cloudpickle.loads(cloudpickle.dumps(torch_batch.default_collate))  # pylint: disable=g-unsafe-pickle-load
 

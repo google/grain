@@ -22,19 +22,23 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import cloudpickle
 import grain
 import multiprocessing as mp
 from grain._src.python import options as grain_options
 from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
+from grain._src.python.experimental.torch import batch as torch_batch
 from grain._src.python.experimental.torch import options as torch_options
 from grain._src.python.experimental.torch import prefetch as torch_prefetch
 from grain._src.python.ipc import shared_memory_array
 import numpy as np
 
 torch_lib: Any = None
+torch_pytree: Any = None
 try:
   import torch as torch_lib  # pylint: disable=g-import-not-at-top
+  import torch.utils._pytree as torch_pytree  # pylint: disable=g-import-not-at-top
 except ImportError:
   pass
 
@@ -74,6 +78,25 @@ def _worker_num_threads(_: int) -> int:
 class _MainSample:
   img: Any
   label: int
+
+
+@dataclasses.dataclass
+class _RegisteredSample:
+  img: Any
+  label: Any
+
+
+@dataclasses.dataclass
+class _RegisteredOuter:
+  sample: Any
+  extra: Any
+
+
+if torch_lib is not None:
+  # The test runs as `__main__`, like a training script, so the workers get
+  # these classes from `cloudpickle`, and their registrations with the dataset.
+  torch_pytree.register_dataclass(_RegisteredSample)
+  torch_pytree.register_dataclass(_RegisteredOuter)
 
 
 def _set_four_threads(worker_index: int, worker_count: int) -> None:
@@ -378,11 +401,34 @@ class TorchPrefetchIpcTest(parameterized.TestCase):
     with self.assertRaises(FileNotFoundError):
       shared_memory.SharedMemory(metadata.name)
 
+  def test_pickle_element_unlinks_shared_memory_of_registered_types(self):
+    copied = []
+    original_copy_to_shm = shared_memory_array.copy_to_shm
+
+    def copy_to_shm(*args, **kwargs):
+      copied.append(original_copy_to_shm(*args, **kwargs))
+      return copied[-1]
+
+    element = torch_prefetch._encode_element(  # pylint: disable=protected-access
+        _RegisteredSample(torch_lib.zeros(1024), threading.Lock())
+    )
+    with mock.patch.object(shared_memory_array, "copy_to_shm", copy_to_shm):
+      with self.assertRaisesRegex(pickle.PicklingError, "cannot be pickled"):
+        torch_prefetch._pickle_element(element, 0)  # pylint: disable=protected-access
+
+    metadata = copied[0].children[0].data
+    self.assertIsInstance(
+        metadata, shared_memory_array.SharedMemoryArrayMetadata
+    )
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(metadata.name)
+
   @parameterized.named_parameters(
       ("in_dict", lambda t: {"tensor": t}),
-      # A dataclass is a leaf for `tree_lib`, so `_encode_leaf` does not see its
-      # tensors, and a local class is pickled by value.
+      # An unregistered dataclass is a leaf, so `_encode_element` does not see
+      # its tensors, and a local class is pickled by value.
       ("in_local_class", _local_holder),
+      ("in_registered_dataclass", lambda t: _RegisteredSample(t, 0)),
   )
   def test_pickle_element_raises_for_non_leaf_tensor_that_requires_grad(
       self, make_element
@@ -390,9 +436,10 @@ class TorchPrefetchIpcTest(parameterized.TestCase):
     # Like `multiprocessing`, `_pickle_element` refuses to pass such a tensor,
     # instead of dropping its `grad_fn`.
     tensor = torch_lib.ones(2, requires_grad=True) * 2
+    element = torch_prefetch._encode_element(make_element(tensor))  # pylint: disable=protected-access
 
     with self.assertRaisesRegex(pickle.PicklingError, "requires_grad"):
-      torch_prefetch._pickle_element(make_element(tensor), 0)  # pylint: disable=protected-access
+      torch_prefetch._pickle_element(element, 0)  # pylint: disable=protected-access
 
   def test_pickle_element_copies_tensors_that_are_not_encoded(self):
     # PyTorch's `multiprocessing` reducers would pass the tensor as a file
@@ -447,6 +494,255 @@ class TorchPrefetchIpcTest(parameterized.TestCase):
       self.assertIsInstance(sample, _MainSample)
       self.assertEqual(sample.img.tolist(), [i, i])
       self.assertEqual(sample.label, i)
+
+  def _prefetch_and_record_shared_tensors(
+      self, make_element: Any, num_elements: int = 4
+  ) -> tuple[list[Any], list[Any]]:
+    """Returns the elements of `mp_prefetch` and their shared memory tensors.
+
+    Args:
+      make_element: Returns the element of an index.
+      num_elements: The number of elements.
+
+    Returns:
+      The elements, and the decoded tensors that share their memory with a
+      `SharedMemoryArray` from a worker.
+    """
+    decode_leaf = torch_prefetch._decode_leaf  # pylint: disable=protected-access
+    shared = []
+
+    def record_and_decode(leaf: Any) -> Any:
+      decoded = decode_leaf(leaf)
+      if isinstance(leaf, torch_prefetch._IpcTensor) and isinstance(  # pylint: disable=protected-access
+          leaf.data, shared_memory_array.SharedMemoryArray
+      ):
+        self.assertEqual(decoded.data_ptr(), leaf.data.ctypes.data)
+        shared.append(decoded)
+      return decoded
+
+    ds = (
+        dataset.MapDataset.range(num_elements)
+        .map(make_element)
+        .to_iter_dataset()
+        .pipe(
+            torch_prefetch.multiprocess_prefetch,
+            torch_options.MultiprocessingOptions(num_workers=2),
+        )
+    )
+    with mock.patch.object(torch_prefetch, "_decode_leaf", record_and_decode):
+      results = list(ds)
+    return results, shared
+
+  def _assert_shared(self, tensor: Any, shared: list[Any]) -> None:
+    self.assertTrue(
+        any(tensor is t for t in shared),
+        msg=f"{tensor} does not share memory with a SharedMemoryArray.",
+    )
+
+  def test_registered_dataclass_through_shared_memory(self):
+    # The workers get `_RegisteredSample` from `cloudpickle`, as another class
+    # than the one that the main process registered, and register it from the
+    # registration of the main process.
+    self.assertEqual(_RegisteredSample.__module__, "__main__")
+    results, shared = self._prefetch_and_record_shared_tensors(
+        lambda i: _RegisteredSample(
+            torch_lib.full((4,), i, dtype=torch_lib.float32),
+            torch_lib.tensor(i),
+        )
+    )
+
+    self.assertLen(results, 4)
+    for i, sample in enumerate(results):
+      self.assertIs(type(sample), _RegisteredSample)
+      self.assertEqual(sample.img.tolist(), [i] * 4)
+      self.assertEqual(sample.label.item(), i)
+      self._assert_shared(sample.img, shared)
+      self._assert_shared(sample.label, shared)
+
+  def test_local_registered_class_through_shared_memory(self):
+    @dataclasses.dataclass
+    class LocalSample:  # Pickled by value, as a class defined in `__main__`.
+      img: Any
+      label: Any = None
+
+    torch_pytree.register_dataclass(LocalSample)
+    results, shared = self._prefetch_and_record_shared_tensors(
+        lambda i: LocalSample(torch_lib.full((2,), i))
+    )
+
+    self.assertLen(results, 4)
+    for i, sample in enumerate(results):
+      self.assertIs(type(sample), LocalSample)
+      self.assertEqual(sample.img.tolist(), [i, i])
+      self.assertIsNone(sample.label)
+      self._assert_shared(sample.img, shared)
+
+  def test_unpicklable_registration_does_not_break_mp_prefetch(self):
+    lock = threading.Lock()
+
+    class Unpicklable:
+
+      def __init__(self, value: Any):
+        self.value = value
+
+    def flatten(node: Unpicklable) -> tuple[list[Any], Any]:
+      with lock:  # `cloudpickle` cannot pickle the lock.
+        return [node.value], None
+
+    torch_pytree.register_pytree_node(
+        Unpicklable, flatten, lambda values, _: Unpicklable(*values)
+    )
+    results, shared = self._prefetch_and_record_shared_tensors(
+        lambda i: _RegisteredSample(torch_lib.full((2,), i), i)
+    )
+
+    self.assertLen(results, 4)
+    for i, sample in enumerate(results):
+      self.assertEqual(sample.img.tolist(), [i, i])
+      self._assert_shared(sample.img, shared)
+
+  def test_nested_registered_types_through_shared_memory(self):
+    results, shared = self._prefetch_and_record_shared_tensors(
+        lambda i: _RegisteredOuter(
+            sample=_RegisteredSample(torch_lib.full((2,), i), i),
+            extra=[torch_lib.full((3,), -i), _RegisteredSample(None, i)],
+        )
+    )
+
+    self.assertLen(results, 4)
+    for i, outer in enumerate(results):
+      self.assertIs(type(outer), _RegisteredOuter)
+      self.assertIs(type(outer.sample), _RegisteredSample)
+      self.assertEqual(outer.sample.img.tolist(), [i, i])
+      self.assertEqual(outer.sample.label, i)
+      self.assertEqual(outer.extra[0].tolist(), [-i] * 3)
+      self.assertEqual(outer.extra[1], _RegisteredSample(None, i))
+      self._assert_shared(outer.sample.img, shared)
+      self._assert_shared(outer.extra[0], shared)
+
+  def test_dict_with_registered_dataclass_through_shared_memory(self):
+    def make_element(i: int) -> dict[str, Any]:
+      return {
+          "sample": _RegisteredSample(torch_lib.full((2,), i), f"item_{i}"),
+          "pair": (
+              torch_lib.tensor([i]),
+              _RegisteredSample(i, np.arange(i + 1)),
+          ),
+          "array": np.full((3,), i),
+          "label": i,
+      }
+
+    results, shared = self._prefetch_and_record_shared_tensors(make_element)
+
+    self.assertLen(results, 4)
+    for i, element in enumerate(results):
+      self.assertEqual(set(element), {"sample", "pair", "array", "label"})
+      self.assertEqual(element["sample"].img.tolist(), [i, i])
+      self.assertEqual(element["sample"].label, f"item_{i}")
+      self.assertEqual(element["pair"][0].tolist(), [i])
+      self.assertEqual(element["pair"][1].img, i)
+      # The NumPy arrays in a registered type go through shared memory too.
+      self.assertIsInstance(
+          element["pair"][1].label, shared_memory_array.SharedMemoryArray
+      )
+      np.testing.assert_array_equal(element["pair"][1].label, np.arange(i + 1))
+      self.assertIsInstance(
+          element["array"], shared_memory_array.SharedMemoryArray
+      )
+      self.assertEqual(element["label"], i)
+      self._assert_shared(element["sample"].img, shared)
+      self._assert_shared(element["pair"][0], shared)
+
+  def test_workers_collate_registered_class_defined_in_main(self):
+    # The workers register `_RegisteredSample` before they iterate, so that
+    # `default_collate` collates it in the workers too.
+    ds = (
+        dataset.MapDataset.range(4)
+        .map(lambda i: _RegisteredSample(torch_lib.full((2,), i), i))
+        .batch(2, batch_fn=torch_batch.default_collate)
+        .to_iter_dataset()
+        .pipe(
+            torch_prefetch.multiprocess_prefetch,
+            torch_options.MultiprocessingOptions(num_workers=2),
+        )
+    )
+    results = list(ds)
+
+    self.assertLen(results, 2)
+    for i, batch in enumerate(results):
+      self.assertIs(type(batch), _RegisteredSample)
+      self.assertEqual(batch.img.tolist(), [[2 * i] * 2, [2 * i + 1] * 2])
+      self.assertEqual(batch.label.tolist(), [2 * i, 2 * i + 1])
+
+  def test_requires_grad_tensor_in_registered_dataclass_is_pickled(self):
+    results, shared = self._prefetch_and_record_shared_tensors(
+        lambda i: _RegisteredSample(
+            torch_lib.tensor([float(i)], requires_grad=True),
+            torch_lib.tensor([i]),
+        )
+    )
+
+    self.assertLen(results, 4)
+    for i, sample in enumerate(results):
+      self.assertTrue(sample.img.requires_grad)
+      self.assertEqual(sample.img.tolist(), [float(i)])
+      self.assertFalse(any(sample.img is t for t in shared))
+      self._assert_shared(sample.label, shared)
+
+  def test_encode_element_keeps_elements_without_registered_types(self):
+    tensor = torch_lib.arange(3)
+    element = {"tensor": tensor, "pair": (1, [np.arange(2)]), "none": None}
+
+    encoded = torch_prefetch._encode_element(element)  # pylint: disable=protected-access
+
+    self.assertEqual(set(encoded), {"tensor", "pair", "none"})
+    self.assertIs(type(encoded["tensor"]), torch_prefetch._IpcTensor)  # pylint: disable=protected-access
+    self.assertEqual(encoded["pair"][0], 1)
+    self.assertIs(encoded["pair"][1][0], element["pair"][1][0])
+    self.assertIsNone(encoded["none"])
+
+  def test_registered_dataclass_round_trips_with_min_shm_size(self):
+    small = torch_lib.full((4,), 1, dtype=torch_lib.float32)  # 16 bytes
+    large = torch_lib.full((1024,), 2, dtype=torch_lib.float32)  # 4096 bytes
+    encoded = torch_prefetch._encode_element(_RegisteredSample(small, large))  # pylint: disable=protected-access
+    self.assertIs(type(encoded), torch_prefetch._TorchNode)  # pylint: disable=protected-access
+
+    unpickled = self._round_trip(encoded, min_shm_size=256)
+
+    # The tree spec is pickled with the element, and `min_shm_size` applies to
+    # the tensors of the registered type.
+    self.assertIs(type(unpickled), torch_prefetch._TorchNode)  # pylint: disable=protected-access
+    small_data, large_data = (leaf.data for leaf in unpickled.children)
+    self.assertNotIsInstance(small_data, shared_memory_array.SharedMemoryArray)
+    self.assertIsInstance(large_data, shared_memory_array.SharedMemoryArray)
+    decoded = torch_prefetch._decode_element(unpickled)  # pylint: disable=protected-access
+    self.assertIs(type(decoded), _RegisteredSample)
+    self.assertTrue(torch_lib.equal(decoded.img, small))
+    self.assertTrue(torch_lib.equal(decoded.label, large))
+    self.assertEqual(decoded.label.data_ptr(), large_data.ctypes.data)
+
+  def test_encode_dataset_pickles_pytree_registrations(self):
+    ds = torch_prefetch._TorchIpcEncodeIterDataset(  # pylint: disable=protected-access
+        dataset.MapDataset.range(2).to_iter_dataset()
+    )
+
+    state = ds.__getstate__()
+    # The state, with the registrations, can be pickled to the workers.
+    cloudpickle.dumps(state)
+    # As the worker does after it unpickles the dataset. The workers unpickle
+    # it for real in the tests that run `mp_prefetch`.
+    restored = object.__new__(type(ds))
+    restored.__setstate__(state)
+
+    self.assertIn(
+        _RegisteredSample,
+        [node_def.type for node_def in state["_pytree_node_defs"]],
+    )
+    self.assertNotIn("_pytree_node_defs", vars(restored))
+    self.assertEqual(
+        [torch_prefetch._unpickle_element(element) for element in restored],  # pylint: disable=protected-access
+        [0, 1],
+    )
 
   def test_special_shapes_non_contiguous_neg_and_conj(self):
     def make_special(i: int) -> dict[str, Any]:
@@ -722,6 +1018,32 @@ class TorchPrefetchIpcTest(parameterized.TestCase):
     it.close()
 
     self.assertEqual(summary.nodes[0].output_spec, "Tensor[8]")
+
+  def test_execution_summary_reports_spec_of_decoded_registered_type(self):
+    ds = (
+        dataset.MapDataset.range(4)
+        .map(lambda i: _RegisteredSample(torch_lib.full((8,), i), i))
+        .to_iter_dataset()
+    )
+    ds = dataset.WithOptionsIterDataset(
+        ds,
+        base.DatasetOptions(
+            execution_tracking_mode=base.ExecutionTrackingMode.STAGE_TIMING
+        ),
+    )
+    ds = torch_prefetch.multiprocess_prefetch(
+        ds, torch_options.MultiprocessingOptions(num_workers=2)
+    )
+    it = iter(ds)
+    self.assertLen(list(it), 4)
+
+    summary = dataset.get_execution_summary(it)
+    it.close()
+
+    output_spec = summary.nodes[0].output_spec
+    self.assertIn("_RegisteredSample", output_spec)
+    self.assertIn("Tensor[8]", output_spec)
+    self.assertNotIn("_TorchNode", output_spec)
 
 
 if __name__ == "__main__":

@@ -17,11 +17,10 @@ from __future__ import annotations
 
 import collections.abc
 from collections.abc import Sequence
-import contextlib
 from typing import Any
 
-from grain._src.core import tree_lib
 from grain._src.python.dataset import base
+from grain._src.python.experimental.torch import pytree as torch_pytree
 
 
 def _is_plain_tuple(x: Any) -> bool:
@@ -42,10 +41,10 @@ def _batched_spec(spec: Any, dim0: int | None) -> Any:
       return [_batched_spec(item, dim0) for item in x]
     return base.ShapeDtypeStruct(shape=(dim0,) + x.shape, dtype=x.dtype)
 
-  # TODO: Traverse the spec with a PyTorch backend of `tree_lib`
-  # once it exists, so that types registered with `torch.utils._pytree` are
-  # traversed the same way as in PyTorch.
-  return tree_lib.map_structure(batch_leaf, spec, is_leaf=_is_plain_tuple)
+  # `default_collate` collates the children of the types registered with
+  # `torch.utils._pytree` into a batch of the same type (`_collate_fn_map`), so
+  # the spec is traversed into them too.
+  return torch_pytree.map_structure(batch_leaf, spec, is_leaf=_is_plain_tuple)
 
 
 # The containers that `torch.utils.data._utils.collate.collate` collates itself,
@@ -71,21 +70,6 @@ def _is_collated_by_torch(
   return issubclass(node_type, default_types + _CONTAINERS_COLLATED_BY_TORCH)
 
 
-def _flatten_one_level(element: Any) -> tuple[list[Any], Any]:
-  """Returns the children of ``element`` and the tree spec to rebuild it.
-
-  The children are leaves of the tree spec, whatever their type, so that they
-  are collated by ``collate`` rather than by ``torch.utils._pytree``.
-
-  Args:
-    element: An element of a type that is registered with
-      ``torch.utils._pytree``.
-  """
-  import torch.utils._pytree as pytree  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
-
-  return pytree.tree_flatten(element, is_leaf=lambda node: node is not element)
-
-
 def _collate_pytree_node(
     batch: Sequence[Any], *, collate_fn_map: dict[Any, Any]
 ) -> Any:
@@ -108,7 +92,6 @@ def _collate_pytree_node(
     RuntimeError: If the elements do not all have the same tree spec, such as
       the same fields set to `None`.
   """
-  import torch.utils._pytree as pytree  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
   from torch.utils.data._utils import collate as torch_collate  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
 
   # `collate` chooses the collate function from the first element only, and
@@ -123,7 +106,7 @@ def _collate_pytree_node(
         f" collated, got {elem_type.__name__} and"
         f" {', '.join(sorted(t.__name__ for t in other_types))}."
     )
-  flattened = [_flatten_one_level(element) for element in batch]
+  flattened = [torch_pytree.flatten_one_level(element) for element in batch]
   _, spec = flattened[0]
   if spec.is_leaf():
     # A subclass of a registered type, which `collate_fn_map` matches with
@@ -144,7 +127,7 @@ def _collate_pytree_node(
       torch_collate.collate(list(samples), collate_fn_map=collate_fn_map)
       for samples in zip(*(c for c, _ in flattened))
   ]
-  return pytree.tree_unflatten(collated_children, spec)
+  return torch_pytree.unflatten(collated_children, spec)
 
 
 # `(registry key, pytree types)` of the last `_custom_pytree_types` call.
@@ -162,14 +145,9 @@ def _custom_pytree_types(torch_collate: Any) -> tuple[type[Any], ...]:
     torch_collate: The ``torch.utils.data._utils.collate`` module, which is
       imported lazily by the caller.
   """
-  import torch.utils._pytree as pytree  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
-
   global _custom_pytree_types_cache
   fn_map = torch_collate.default_collate_fn_map
-  # `torch.utils._pytree` registers types under this lock, which another thread
-  # may do while this one reads the registry, e.g. in free-threaded Python.
-  with getattr(pytree, "_NODE_REGISTRY_LOCK", contextlib.nullcontext()):
-    node_types = list(pytree.SUPPORTED_NODES)
+  node_types = torch_pytree.all_node_types()
   cache_key = (len(node_types), tuple(fn_map))
   cached_key, cached_types = _custom_pytree_types_cache
   if cache_key == cached_key:
