@@ -87,6 +87,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     raising `TypeError` for elements with arrays that cannot be converted to
     NumPy arrays, such as PyTorch tensors on a GPU. Their shape is read from
     their `shape` attribute instead.
+  * Fixed the bytes-read metric of data sources counting JAX arrays, PyTorch
+    tensors and other non-NumPy arrays as 0 bytes. Leaves with an integer
+    `nbytes` attribute are now counted by their `nbytes`.
 
 ## Grain 0.2.19 (November 13, 2026)
 

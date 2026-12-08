@@ -17,6 +17,8 @@ from absl.testing import absltest
 from grain._src.core import tree_lib
 from grain._src.core import tree_lib_test
 import jax
+from jax import numpy as jnp
+import numpy as np
 
 
 class MyTree:
@@ -37,6 +39,23 @@ class TreeJaxTest(tree_lib_test.TreeTest):
     )
     self.assertEqual(
         tree_lib.map_structure(lambda x: x + 1, MyTree(1, 2)), MyTree(2, 3)
+    )
+
+  def test_estimate_byte_size_counts_jax_arrays(self):
+    structure = {
+        "a": jnp.ones((2, 3), dtype=jnp.float32),
+        "b": [jnp.ones(5, dtype=jnp.bfloat16), np.ones(4, dtype=np.int8)],
+        "c": b"abc",
+        "d": 1,
+    }
+    self.assertEqual(
+        tree_lib.estimate_byte_size(structure), 2 * 3 * 4 + 5 * 2 + 4 + 3
+    )
+
+  def test_estimate_byte_size_counts_single_jax_array(self):
+    self.assertEqual(
+        tree_lib.estimate_byte_size(jnp.zeros((4, 4), dtype=jnp.int32)),
+        4 * 4 * 4,
     )
 
 

@@ -21,7 +21,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import cloudpickle
 import grain
+from grain._src.core import monitoring as grain_monitoring
 from grain._src.core import transforms
+from grain._src.core import tree_lib
 import multiprocessing as mp
 from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
@@ -647,6 +649,50 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
       self.assertLen(ds, 2)
       with self.assertRaises(ImportError):
         _ = ds[0]
+
+
+@absltest.skipIf(torch_lib is None, "PyTorch is not available.")
+class TensorByteSizeTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("float32", "float32", 4),
+      ("bfloat16", "bfloat16", 2),
+      ("uint8", "uint8", 1),
+  )
+  def test_estimate_byte_size_counts_tensor(self, dtype_name, itemsize):
+    tensor = torch_lib.zeros((2, 3), dtype=getattr(torch_lib, dtype_name))
+    self.assertEqual(tree_lib.estimate_byte_size(tensor), 2 * 3 * itemsize)
+
+  def test_estimate_byte_size_counts_tensors_in_tree(self):
+    structure = {
+        "image": torch_lib.zeros((3, 4, 4), dtype=torch_lib.uint8),
+        "label": torch_lib.tensor(1, dtype=torch_lib.int64),
+        "text": b"abc",
+        "mask": np.ones(5, dtype=np.bool_),
+        "id": 7,
+    }
+    self.assertEqual(
+        tree_lib.estimate_byte_size(structure), 3 * 4 * 4 + 8 + 3 + 5
+    )
+
+  def test_estimate_byte_size_counts_meta_tensor_by_shape_and_dtype(self):
+    tensor = torch_lib.empty((4, 4), dtype=torch_lib.float16, device="meta")
+    self.assertEqual(tree_lib.estimate_byte_size(tensor), 4 * 4 * 2)
+
+  def test_estimate_byte_size_does_not_raise_for_sparse_tensor(self):
+    tensor = torch_lib.zeros((4, 4)).to_sparse()
+    self.assertGreaterEqual(tree_lib.estimate_byte_size([tensor, b"ab"]), 2)
+
+  def test_source_records_bytes_read_of_tensors(self):
+    ds = grain_torch.MapDataset.source(
+        [torch_lib.zeros(8, dtype=torch_lib.float32)] * 4
+    )
+    with mock.patch.object(
+        grain_monitoring, "record_bytes_read_and_latency", autospec=True
+    ) as record:
+      _ = ds[0]
+    record.assert_called_once()
+    self.assertEqual(record.call_args.kwargs["num_bytes"], 8 * 4)
 
 
 def _torch_iter_dataset(start: int = 0) -> Any:

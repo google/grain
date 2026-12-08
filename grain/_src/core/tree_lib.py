@@ -323,15 +323,48 @@ def spec_like(structure):
   )
 
 
+# Leaf types that `estimate_byte_size` counts as zero without looking for an
+# `nbytes` attribute. NumPy scalars have `nbytes`, but are not counted, like
+# Python scalars.
+_NO_BYTE_SIZE_TYPES = (int, float, complex, type(None), np.generic)
+
+
+def _array_like_nbytes(x) -> int:
+  """Returns `x.nbytes` if it is a non-negative integer, otherwise 0."""
+  try:
+    # `getattr` with a default is much faster than catching `AttributeError`
+    # for the common leaves without `nbytes`.
+    nbytes = getattr(x, "nbytes", None)
+  except Exception:  # pylint: disable=broad-exception-caught
+    # A property that raises, e.g. on tensor types that do not support it.
+    return 0
+  if isinstance(nbytes, (int, np.integer)) and not isinstance(
+      nbytes, (bool, np.bool_)
+  ):
+    return max(int(nbytes), 0)
+  return 0
+
+
 def estimate_byte_size(structure) -> int:
-  """Returns estimated total byte size of the given tree."""
+  """Returns estimated total byte size of the given tree.
+
+  Counts the length of `bytes` and `str` leaves and the `nbytes` of NumPy arrays
+  and other array-like leaves with an integer `nbytes` attribute, such as JAX
+  arrays and PyTorch tensors. Other leaves count as zero.
+
+  Args:
+    structure: The tree to estimate the byte size of.
+
+  Returns:
+    The estimated total byte size of the leaves of the tree.
+  """
   # Fast path for serialized data.
   if isinstance(structure, (bytes, str)):
     return len(structure)
 
   result = 0
 
-  # This is intentionally very light and only handles the the most common types
+  # This is intentionally very light and only handles the most common types
   # that have a non-trivial byte size to avoid overheads.
   def add_byte_size(x):
     nonlocal result
@@ -339,6 +372,10 @@ def estimate_byte_size(structure) -> int:
       result += len(x)
     elif isinstance(x, np.ndarray):
       result += x.nbytes
+    elif not isinstance(x, _NO_BYTE_SIZE_TYPES):
+      # Array-like types of other frameworks, e.g. `jax.Array` and
+      # `torch.Tensor`, without importing them.
+      result += _array_like_nbytes(x)
 
   map_structure(add_byte_size, structure)
   return result
