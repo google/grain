@@ -19,12 +19,14 @@ import logging as std_logging
 from multiprocessing import queues
 from multiprocessing import shared_memory
 import os
+import pickle
 import queue
 import sys
+import threading
 import time
 import traceback
 import types
-from typing import TypeVar
+from typing import Any, TypeVar
 from unittest import mock
 import weakref
 
@@ -66,6 +68,12 @@ class _SlowLargePickle:
     return bytes, (bytes(200_000),)
 
 
+@dataclasses.dataclass
+class _MainSample:
+  array: np.ndarray
+  label: int
+
+
 class ClearQueueAndMaybeUnlinkShmTest(absltest.TestCase):
 
   def test_keeps_draining_after_unlink_failure(self):
@@ -81,6 +89,195 @@ class ClearQueueAndMaybeUnlinkShmTest(absltest.TestCase):
     self.assertEqual(count, 2)
     with self.assertRaises(FileNotFoundError):
       shared_memory.SharedMemory(name=still_linked.name, create=False)
+
+
+class ElementPicklingTest(absltest.TestCase):
+
+  def _round_trip(self, element: Any, min_shm_size: int = 0) -> Any:
+    """Pickles `element` as a worker does and unpickles it as the main does."""
+    pickled = process_prefetch._pickle_element(element, min_shm_size)  # pylint: disable=protected-access
+    # Grain's queue pickles and unpickles `_PickledElement` between processes.
+    pickled = pickle.loads(pickle.dumps(pickled))  # pylint: disable=g-unsafe-pickle-load
+    return process_prefetch._unpickle_element(pickled)  # pylint: disable=protected-access
+
+  def _assert_unlinked(self, name: str) -> None:
+    """Asserts that the shared memory `name` is unlinked.
+
+    A deleted array may unlink its shared memory in another thread, so this
+    waits for it.
+
+    Args:
+      name: The name of the shared memory.
+    """
+    deadline = time.monotonic() + 10
+    while True:
+      try:
+        shm = shared_memory.SharedMemory(name)
+      except FileNotFoundError:
+        return
+      shm.close()
+      if time.monotonic() > deadline:
+        self.fail(f'The shared memory {name} is still linked.')
+      time.sleep(0.01)
+
+  def test_pickle_element_round_trips_through_shared_memory(self):
+    element = {'array': np.arange(3), 'label': 1}
+
+    pickled = process_prefetch._pickle_element(element, min_shm_size=0)  # pylint: disable=protected-access
+    self.assertLen(pickled.shm, 1)
+    shared_memory_array.unlink_shm(pickled)
+    unpickled = self._round_trip(element)
+
+    self.assertIsInstance(
+        unpickled['array'], shared_memory_array.SharedMemoryArray
+    )
+    np.testing.assert_array_equal(unpickled['array'], element['array'])
+    self.assertEqual(unpickled['label'], 1)
+
+  def test_pickle_element_keeps_arrays_below_min_shm_size_inline(self):
+    element = {'array': np.arange(3)}
+
+    pickled = process_prefetch._pickle_element(element, min_shm_size=1 << 20)  # pylint: disable=protected-access
+    unpickled = self._round_trip(element, min_shm_size=1 << 20)
+
+    self.assertEmpty(pickled.shm)
+    self.assertNotIsInstance(
+        unpickled['array'], shared_memory_array.SharedMemoryArray
+    )
+    np.testing.assert_array_equal(unpickled['array'], element['array'])
+
+  def test_pickle_element_pickles_local_classes_by_value(self):
+    class Local:  # `pickle` cannot pickle instances of a local class.
+
+      def __init__(self, value: int):
+        self.value = value
+
+    unpickled = self._round_trip(Local(3))
+
+    self.assertIsInstance(unpickled, Local)
+    self.assertEqual(unpickled.value, 3)
+
+  def test_pickle_element_raises_on_unpicklable_element(self):
+    with self.assertRaisesRegex(pickle.PicklingError, 'cannot be pickled'):
+      process_prefetch._pickle_element({'lock': threading.Lock()}, 0)  # pylint: disable=protected-access
+
+  def test_pickle_element_raises_on_objects_in_object_arrays(self):
+    # `copy_to_shm` does not move arrays of Python objects to shared memory, so
+    # their objects are pickled.
+    objects = np.empty(1, dtype=object)
+    objects[0] = threading.Lock()
+
+    with self.assertRaisesRegex(pickle.PicklingError, 'cannot be pickled'):
+      process_prefetch._pickle_element(  # pylint: disable=protected-access
+          {'objects': objects, 'numbers': np.arange(3)}, 0
+      )
+
+  def test_pickle_element_unlinks_shared_memory_when_it_raises(self):
+    copied = []
+    original_copy_to_shm = shared_memory_array.copy_to_shm
+
+    def copy_to_shm(*args, **kwargs):
+      copied.append(original_copy_to_shm(*args, **kwargs))
+      return copied[-1]
+
+    with mock.patch.object(shared_memory_array, 'copy_to_shm', copy_to_shm):
+      with self.assertRaisesRegex(pickle.PicklingError, 'cannot be pickled'):
+        process_prefetch._pickle_element(  # pylint: disable=protected-access
+            {'array': np.zeros(1024), 'lock': threading.Lock()}, 0
+        )
+
+    metadata = copied[0]['array']
+    self.assertIsInstance(
+        metadata, shared_memory_array.SharedMemoryArrayMetadata
+    )
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(metadata.name)
+
+  def test_pickle_element_unlinks_duplicate_shared_memory_once_when_it_raises(
+      self,
+  ):
+    shm_arr = shared_memory_array.SharedMemoryArray((16,), dtype=np.int64)
+    shm_name = shm_arr.metadata.name
+
+    with self.assertRaisesRegex(pickle.PicklingError, 'cannot be pickled'):
+      process_prefetch._pickle_element(  # pylint: disable=protected-access
+          {'a': shm_arr, 'b': shm_arr, 'lock': threading.Lock()}, 0
+      )
+
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(shm_name)
+
+  def test_pickle_element_round_trips_aliased_shared_memory_views(self):
+    shm_arr = shared_memory_array.SharedMemoryArray((2, 4), dtype=np.int64)
+    shm_arr[:] = np.arange(8, dtype=np.int64).reshape(2, 4)
+    shm_name = shm_arr.metadata.name
+    reshaped = shm_arr.reshape(8)
+    as_bytes = shm_arr.view(np.uint8)
+
+    unpickled = self._round_trip({
+        'orig': shm_arr,
+        'same': shm_arr,
+        'reshaped': reshaped,
+        'as_bytes': as_bytes,
+    })
+
+    self.assertEqual(unpickled['orig'].shape, (2, 4))
+    self.assertEqual(unpickled['orig'].dtype, np.int64)
+    self.assertEqual(unpickled['same'].shape, (2, 4))
+    self.assertEqual(unpickled['reshaped'].shape, (8,))
+    self.assertEqual(unpickled['reshaped'].dtype, np.int64)
+    self.assertEqual(unpickled['as_bytes'].shape, (2, 32))
+    self.assertEqual(unpickled['as_bytes'].dtype, np.uint8)
+    np.testing.assert_array_equal(unpickled['orig'], shm_arr)
+    np.testing.assert_array_equal(unpickled['reshaped'], reshaped)
+    np.testing.assert_array_equal(unpickled['as_bytes'], as_bytes)
+    # Deleting the aliased views must unlink the segment cleanly once.
+    del unpickled
+    gc.collect()
+    self._assert_unlinked(shm_name)
+
+  def test_unpickle_element_unlinks_shared_memory_when_unpickling_raises(self):
+    pickled = process_prefetch._pickle_element(  # pylint: disable=protected-access
+        {'array': np.arange(3)}, min_shm_size=0
+    )
+    (metadata,) = pickled.shm
+
+    with self.assertRaises(pickle.UnpicklingError):
+      process_prefetch._unpickle_element(  # pylint: disable=protected-access
+          pickled._replace(data=b'not a pickle')
+      )
+
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(metadata.name)
+
+  def test_unpickle_element_unlinks_shared_memory_when_opening_raises(self):
+    pickled = process_prefetch._pickle_element(  # pylint: disable=protected-access
+        {'a': np.arange(3), 'b': np.arange(4), 'c': np.arange(5)},
+        min_shm_size=0,
+    )
+    names = [metadata.name for metadata in pickled.shm]
+    self.assertLen(names, 3)
+    original_from_metadata = shared_memory_array.SharedMemoryArray.from_metadata
+    opened = []
+
+    def from_metadata(metadata):
+      # Opens the first array, fails on the second and never gets to the third.
+      if opened:
+        raise OSError('Cannot open the shared memory.')
+      opened.append(metadata.name)
+      return original_from_metadata(metadata)
+
+    with mock.patch.object(
+        shared_memory_array.SharedMemoryArray, 'from_metadata', from_metadata
+    ):
+      with self.assertRaisesRegex(OSError, 'Cannot open the shared memory'):
+        process_prefetch._unpickle_element(pickled)  # pylint: disable=protected-access
+
+    self.assertLen(opened, 1)
+    # The array that was opened unlinks its shared memory when it is deleted.
+    gc.collect()
+    for name in names:
+      self._assert_unlinked(name)
 
 
 class ProcessPrefetchIterDatasetTest(parameterized.TestCase):
@@ -853,6 +1050,45 @@ class MultiprocessingPrefetchTest(parameterized.TestCase):
     ):
       list(ds)
 
+  def test_class_defined_in_main_through_mp_prefetch(self):
+    # The test runs as `__main__`, like a training script. Workers receive
+    # `_MainSample` via `cloudpickle` with the dataset, and plain `pickle`
+    # cannot serialize its instances back from workers.
+    self.assertEqual(_MainSample.__module__, '__main__')
+    ds = (
+        dataset.MapDataset.range(4)
+        .map(lambda i: _MainSample(np.full((2,), i), i))
+        .to_iter_dataset()
+    )
+    ds = process_prefetch.multiprocess_prefetch(ds, num_workers=2)
+    results = list(ds)
+
+    self.assertLen(results, 4)
+    for i, sample in enumerate(results):
+      self.assertIsInstance(sample, _MainSample)
+      np.testing.assert_array_equal(sample.array, [i, i])
+      self.assertEqual(sample.label, i)
+
+  def test_unpicklable_element_raises_through_mp_prefetch(self):
+    # `multiprocessing.Queue`'s feeder thread used to drop unpicklable elements
+    # without raising an error, causing the iterator to end early.
+    ds = (
+        dataset.MapDataset.range(4)
+        .map(lambda i: {'lock': threading.Lock(), 'index': i})
+        .to_iter_dataset()
+    )
+    ds = process_prefetch.multiprocess_prefetch(ds, num_workers=2)
+
+    with self.assertRaisesRegex(pickle.PicklingError, 'cannot be pickled'):
+      list(ds)
+
+  def test_none_elements_through_mp_prefetch(self):
+    ds = dataset.MapDataset.source([None, 1, None, 3]).to_iter_dataset(
+        allow_nones=True
+    )
+    ds = process_prefetch.multiprocess_prefetch(ds, num_workers=2)
+    self.assertEqual(list(ds), [None, 1, None, 3])
+
   def test_reports_unpicklable_transform(self):
     class UnpicklableObject:
 
@@ -1183,6 +1419,17 @@ class MultiprocessingPrefetchTest(parameterized.TestCase):
       next(ds_iter)
     shard_it = getattr(ds_iter, '_iterators_in_use')[0]
     worker = shard_it._parent._prefetch_process
+    # Wait for the worker to fill the queue buffer so close() exercises
+    # draining a non-empty pipe backlog before the worker exits.
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+      try:
+        if shard_it._parent._buffer.full():
+          break
+      except NotImplementedError:
+        time.sleep(1.0)
+        break
+      time.sleep(0.05)
 
     ds_iter.close()
 

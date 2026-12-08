@@ -23,13 +23,15 @@ of `copy_to_shm` and `open_from_shm`, a leaf function applied with
 1. In the worker, `_encode_leaf` replaces each tensor with an `_IpcTensor`: the
    NumPy array that shares the tensor's memory (`torch.Tensor.numpy`) and the
    metadata to rebuild the tensor.
-2. Still in the worker, `_pickle_element` applies Grain's `copy_to_shm`, which
-   moves the NumPy array to shared memory like any other array, and pickles the
-   rest of the element with `cloudpickle`. An element that cannot be pickled
-   raises an error there, instead of being dropped by the queue.
-3. In the main process, `_unpickle_element` unpickles the element with the
-   arrays that Grain opened from shared memory, and `_decode_leaf` turns each
-   `_IpcTensor` back into a tensor that shares its memory with the array.
+2. Grain's `mp_prefetch` moves the NumPy array to shared memory like any other
+   array and pickles the rest of the element in the worker with `cloudpickle`.
+3. In the main process, `_decode_leaf` turns each `_IpcTensor` back into a
+   tensor that shares its memory with the array.
+
+`cloudpickle` pickles a non-leaf tensor that requires grad without its
+`grad_fn`, so that the main process would get a leaf tensor. Like
+`multiprocessing`, the worker raises an error for such a tensor instead
+(`_check_no_non_leaf_grad_tensor`).
 
 TODO: Support `torch.Tensor` leaves in `copy_to_shm` and
 `open_from_shm`, and remove `_IpcTensor` and the encode/decode datasets below.
@@ -40,7 +42,6 @@ from __future__ import annotations
 from collections.abc import Callable
 import dataclasses
 import functools
-import io
 import os
 import pickle
 import sys
@@ -53,7 +54,6 @@ from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
 from grain._src.python.dataset import stats as dataset_stats
 from grain._src.python.experimental.torch import options as torch_options
-from grain._src.python.ipc import shared_memory_array
 import numpy as np
 
 T = TypeVar("T")
@@ -207,125 +207,93 @@ def _is_ipc_tensor(x: Any) -> bool:
   return type(x) is _IpcTensor  # pylint: disable=unidiomatic-typecheck
 
 
-class _ElementPickler(cloudpickle.CloudPickler):
-  """Pickles the elements that the workers pass to the main process.
+class _DiscardingFile:
+  """A file that discards what is written to it."""
 
-  It is `cloudpickle`, so that it pickles the classes and functions that are
-  defined in the `__main__` module of a training script: the workers get them
-  from `cloudpickle` with the dataset, and `pickle` refers to a class by its
-  module and name, under which the worker has another object. `cloudpickle`
-  pickles such a class by value, and the main process gets back the class that
-  the dataset was pickled with. It pickles the other classes and functions by
-  reference, as `pickle` does.
+  def write(self, data: Any) -> int:
+    return len(data)
 
-  It does not use the reducers that PyTorch registers for `multiprocessing`:
-  with the default `file_descriptor` sharing strategy, they pass a tensor as a
-  file descriptor that the main process fetches from the worker when it
-  unpickles the tensor, and Grain's workers may exit before that, e.g. when
-  they are exhausted. The tensors that `_encode_leaf` does not move to shared
-  memory, e.g. in a dataclass, are copied in `data` instead, as `pickle` does.
-  As in `multiprocessing`, a non-leaf tensor that requires grad cannot be
-  pickled, since the main process could not get its autograd graph.
+
+class _NonLeafGradTensorChecker(cloudpickle.CloudPickler):
+  """Pickles an element as Grain's `mp_prefetch` does, to check its tensors.
+
+  Grain pickles the elements of the workers with `cloudpickle`. Unlike the
+  reducers that PyTorch registers for `multiprocessing`, it pickles a non-leaf
+  tensor that requires grad without its `grad_fn`, so that the main process
+  would get a leaf tensor. This pickler raises an error for such a tensor
+  instead, as `multiprocessing` does.
+
+  Only pickling finds every tensor that is pickled with an element: a tensor
+  can be an attribute of an object, a key of a dictionary, in the closure of a
+  function, or in what `__reduce__` returns. So this is the pickler that Grain
+  uses, with the check added. It discards what it pickles.
+
+  It does not pickle what only holds data, which would copy it. Of a NumPy
+  array that does not hold objects, it only pickles the dtype, which is also
+  all that Grain pickles of an array that it moves to shared memory. It skips
+  the storages of tensors. Two limits remain. What a subclass of `np.ndarray`
+  adds to its pickle is not checked, since the subclass is handled like an
+  array. And PyTorch copies a tensor on a device without storage, e.g. XLA, to
+  the CPU when it is pickled.
+
+  Attributes:
+    found: Whether pickling reached a non-leaf tensor that requires grad.
   """
 
-  def __init__(self, file: io.BytesIO):
-    super().__init__(file, pickle.HIGHEST_PROTOCOL)
-    # PyTorch is loaded if the element has tensors.
-    self._tensor_type = getattr(sys.modules.get("torch"), "Tensor", None)
+  def __init__(self, torch: Any):
+    super().__init__(
+        _DiscardingFile(),
+        pickle.HIGHEST_PROTOCOL,
+        # The buffers that objects pickle out of band are passed to this
+        # callback instead of being copied.
+        buffer_callback=lambda _: None,
+    )
+    self._tensor_type = torch.Tensor
+    self._storage_types = (
+        torch.storage.TypedStorage,
+        torch.storage.UntypedStorage,
+    )
+    self.found = False
 
   def reducer_override(self, obj: Any) -> Any:
-    if (
-        self._tensor_type is not None
-        and isinstance(obj, self._tensor_type)
-        and obj.requires_grad
-        and not obj.is_leaf
-    ):
-      raise pickle.PicklingError(
-          "Cannot pickle a non-leaf tensor that requires_grad. Detach it, e.g."
-          " with `tensor.detach()`."
-      )
+    if isinstance(obj, self._tensor_type):
+      if obj.requires_grad and not obj.is_leaf:
+        self.found = True
+        raise pickle.PicklingError(
+            "Cannot pickle a non-leaf tensor that requires_grad. Detach it,"
+            " e.g. with `tensor.detach()`."
+        )
+    elif isinstance(obj, np.ndarray):
+      if not obj.dtype.hasobject:
+        return np.dtype, (obj.dtype,)  # Pickles the dtype, not the data.
+    elif isinstance(obj, self._storage_types):
+      return object, ()  # Skips the storage, which only holds data.
     return super().reducer_override(obj)
 
 
-def _shm_metadata(element: Any) -> tuple[Any, ...]:
-  """Returns the shared memory metadata in `element`, without duplicates."""
-  metadata = {}
-  for leaf in tree_lib.flatten(element):
-    if isinstance(leaf, shared_memory_array.SharedMemoryArrayMetadata):
-      metadata.setdefault(leaf.name, leaf)
-  return tuple(metadata.values())
-
-
-class _PickledElement(NamedTuple):
-  """A worker's element, pickled in the worker.
-
-  Grain's `mp_prefetch` passes the elements of the workers to the main process
-  through a `multiprocessing.Queue`, which pickles them in a background thread
-  and drops an element that it fails to pickle without raising an error. The
-  worker therefore pickles each element itself (`_pickle_element`), after its
-  arrays are moved to shared memory, so that an element that cannot be pickled
-  raises an error, which Grain passes to the main process.
-
-  The shared memory of the element is listed outside `data`, so that Grain
-  opens it in the main process, and unlinks it if the element is dropped, as
-  for the arrays of any other element.
-
-  Attributes:
-    data: The element, pickled with `_ElementPickler`, with its tensors encoded
-      as `_IpcTensor`s and its arrays as `SharedMemoryArrayMetadata`.
-    shm: The `SharedMemoryArrayMetadata` in `data`. Grain's `open_from_shm`
-      replaces them with the `SharedMemoryArray`s in the main process.
-  """
-
-  data: bytes
-  shm: tuple[Any, ...]
-
-
-def _pickle_element(element: Any, min_shm_size: int) -> _PickledElement:
-  """Moves the arrays of `element` to shared memory and pickles it.
-
-  Grain's `copy_to_shm`, which the worker applies to the result, then has
-  nothing left to do: the arrays that it would move are already moved, with the
-  same `min_shm_size`, and the others are pickled in `data`.
+def _check_no_non_leaf_grad_tensor(element: Any) -> None:
+  """Raises if `element` is pickled with a non-leaf tensor that requires grad.
 
   Args:
-    element: The element, with its tensors encoded as `_IpcTensor`s.
-    min_shm_size: The minimum size of an array to move to shared memory.
-
-  Returns:
-    The pickled element.
+    element: The element that Grain's `mp_prefetch` is going to pickle, with its
+      tensors encoded as `_IpcTensor`s.
 
   Raises:
-    pickle.PicklingError: If the element cannot be pickled. The shared memory
-      that was allocated for it is unlinked.
+    pickle.PicklingError: If pickling `element` reaches a non-leaf tensor that
+      requires grad.
   """
-  element = shared_memory_array.copy_to_shm(element, min_size=min_shm_size)
+  # PyTorch is loaded if the element has tensors.
+  torch = sys.modules.get("torch")
+  if torch is None:
+    return
+  checker = _NonLeafGradTensorChecker(torch)
   try:
-    buffer = io.BytesIO()
-    _ElementPickler(buffer).dump(element)
-  except Exception as e:
-    shared_memory_array.unlink_shm(element)
-    raise pickle.PicklingError(
-        "`mp_prefetch` cannot pass an element of type"
-        f" `{type(element).__name__}` from a worker process to the main"
-        f" process, because it cannot be pickled: {e!r}"
-    ) from e
-  return _PickledElement(data=buffer.getvalue(), shm=_shm_metadata(element))
-
-
-def _unpickle_element(element: _PickledElement) -> Any:
-  """Returns the element of `element` with the arrays that Grain opened."""
-  arrays = {array.shm.name: array for array in element.shm}
-
-  def open_array(leaf: Any) -> Any:
-    if isinstance(leaf, shared_memory_array.SharedMemoryArrayMetadata):
-      return arrays[leaf.name]
-    return leaf
-
-  # `data` comes from a worker process of the same pipeline, through the queue
-  # that would unpickle it anyway.
-  unpickled = pickle.loads(element.data)  # pylint: disable=g-unsafe-pickle-load
-  return tree_lib.map_structure(open_array, unpickled)
+    checker.dump(element)
+  except Exception:  # pylint: disable=broad-exception-caught
+    if checker.found:
+      raise
+    # Any other error means that `element` cannot be pickled. Grain's
+    # `mp_prefetch` raises it when it pickles `element`.
 
 
 class _TorchIpcEncodeDatasetIterator(dataset.DatasetIterator[Any]):
@@ -339,12 +307,9 @@ class _TorchIpcEncodeDatasetIterator(dataset.DatasetIterator[Any]):
     with self._stats.record_self_time():
       if element is None:
         return None
-      return _pickle_element(
-          tree_lib.map_structure(_encode_leaf, element),
-          # `DatasetOptions` replaces the `_Default` values with their values.
-          # pyrefly: ignore[bad-argument-type]
-          min_shm_size=self._ctx.dataset_options.min_shm_size,
-      )
+      encoded = tree_lib.map_structure(_encode_leaf, element)
+      _check_no_non_leaf_grad_tensor(encoded)
+      return encoded
 
   def get_state(self) -> dict[str, Any]:
     return self._parent.get_state()
@@ -407,11 +372,7 @@ class _TorchIpcDecodeDatasetIterator(dataset.DatasetIterator[T]):
       if element is None:
         return None  # pyrefly: ignore[bad-return]
       return self._stats.record_output_spec(
-          tree_lib.map_structure(
-              _decode_leaf,
-              _unpickle_element(element),
-              is_leaf=_is_ipc_tensor,
-          )
+          tree_lib.map_structure(_decode_leaf, element, is_leaf=_is_ipc_tensor)
       )
 
   def get_state(self) -> dict[str, Any]:

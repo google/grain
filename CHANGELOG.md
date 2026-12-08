@@ -42,9 +42,6 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     - `batch` also collates the types registered with
       `torch.utils._pytree`, such as dataclasses registered with
       `register_dataclass`, into a batch of the same type.
-    - `mp_prefetch` passes the instances of classes defined in `__main__`
-      with `cloudpickle`, and raises a `pickle.PicklingError` for an
-      element that cannot be pickled, instead of silently dropping it.
     - `device_put`, the PyTorch counterpart of
       `grain.experimental.device_put`, which prefetches elements and copies
       their tensors to a PyTorch device, on a side CUDA stream for GPUs.
@@ -94,6 +91,14 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
   * Fixed the bytes-read metric of data sources counting JAX arrays, PyTorch
     tensors and other non-NumPy arrays as 0 bytes. Leaves with an integer
     `nbytes` attribute are now counted by their `nbytes`.
+  * `mp_prefetch` (`ProcessPrefetchIterDataset`) now pickles elements in the
+    worker with `cloudpickle` after moving arrays to shared memory, so
+    instances of classes defined in `__main__` pass through workers and
+    unpicklable elements raise `pickle.PicklingError` instead of being silently
+    dropped. Elements are no longer pickled with the reducers registered with
+    `multiprocessing`, so PyTorch tensors in them are copied between processes
+    instead of shared. Use `grain.experimental.torch` to pass CPU tensors
+    through Grain's shared memory.
 
 ## Grain 0.2.19 (November 13, 2026)
 

@@ -55,7 +55,6 @@ py_library(
         "//grain/_src/python/dataset",
         "//grain/_src/python/dataset:base",
         "//grain/_src/python/dataset:stats",
-        "//grain/_src/python/ipc:shared_memory_array",
         "@pypi//cloudpickle:pkg",
         "@pypi//numpy:pkg",
     ],
