@@ -28,6 +28,7 @@ from grain._src.python.dataset import dataset
 from grain._src.python.dataset import stats as dataset_stats
 from grain._src.python.experimental.torch import batch as torch_batch
 from grain._src.python.experimental.torch import checkpoint as torch_checkpoint
+from grain._src.python.experimental.torch import packing_utils
 from grain._src.python.experimental.torch import prefetch as torch_prefetch
 from grain._src.python.experimental.torch import random_map as torch_random_map
 
@@ -732,6 +733,10 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
   - ``mp_prefetch`` limits PyTorch threads in worker processes and passes CPU
     tensors between processes through Grain's shared memory.
   - ``with_options`` applies ``DatasetOptions``.
+  - Grain's packing datasets, ``grain.experimental.FirstFitPackIterDataset``,
+    ``BestFitPackIterDataset`` and ``ConcatThenSplitIterDataset``, return
+    their packed rows as ``torch.Tensor``s when they are applied with ``pipe``
+    or converted with ``from_dataset``. See ``pipe``.
   - Transformations return ``grain.experimental.torch.IterDataset``, and
     iterating returns ``grain.experimental.torch.DatasetIterator``.
 
@@ -760,6 +765,11 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
           f" {type(inner).__name__}."
       )
     unwrapped = _unwrap_iter(inner)
+    if packing_utils.is_packing_dataset(unwrapped):
+      # The packing datasets pack the elements into NumPy arrays. Their rows
+      # are returned as tensors, as the batches of `batch` are, also when they
+      # are not batched afterwards.
+      unwrapped = packing_utils.NumpyToTensorIterDataset(unwrapped)
     # Pass empty parents to `super().__init__()` so `unwrapped.has_child` stays
     # `False`, which lets `_OutputIterDataset` run inside `unwrapped.__iter__`.
     super().__init__(())
@@ -791,7 +801,10 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
 
     Use it to get the PyTorch defaults for a pipeline that was built with
     ``grain.IterDataset``, for example by a library function. ``ds`` is returned
-    unchanged if it already is a ``grain.experimental.torch.IterDataset``.
+    unchanged if it already is a ``grain.experimental.torch.IterDataset``. If
+    ``ds`` is a packing dataset, such as
+    ``grain.experimental.FirstFitPackIterDataset``, its rows are returned as
+    ``torch.Tensor``s, as with ``pipe``.
 
     Example usage::
 
@@ -1060,6 +1073,15 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
     can be used in a PyTorch pipeline. Such a class is applied to the
     ``grain.IterDataset`` that this dataset wraps.
 
+    The packing datasets, ``grain.experimental.FirstFitPackIterDataset``,
+    ``BestFitPackIterDataset`` and ``ConcatThenSplitIterDataset``, pack the
+    elements into NumPy arrays. When ``func`` returns one of them, the NumPy
+    arrays in its rows are returned as ``torch.Tensor``s, which share their
+    memory where possible, so the rows are tensors whether or not they are
+    batched afterwards. Arrays of dtypes that PyTorch does not have, such as
+    strings, are returned as is. A packing dataset that is built on this
+    dataset without ``pipe`` returns NumPy arrays.
+
     Example usage::
 
       ds = grain_torch.MapDataset.range(8).to_iter_dataset()
@@ -1067,6 +1089,17 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
           grain.experimental.WindowShuffleIterDataset, window_size=4, seed=0
       )
       ds = ds.batch(2)  # Batches are `torch.Tensor`s.
+
+      ds = grain_torch.MapDataset.source(
+          [{"tokens": torch.arange(n)} for n in (2, 3, 1)]
+      ).to_iter_dataset()
+      ds = ds.pipe(
+          grain.experimental.FirstFitPackIterDataset,
+          length_struct={"tokens": 4},
+          num_packing_bins=2,
+      )
+      # Rows are dicts of `torch.Tensor`s of shape (4,), with
+      # "tokens_segment_ids" and "tokens_positions".
 
     Args:
       func: A callable that takes this dataset as its first argument.

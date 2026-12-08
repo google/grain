@@ -62,12 +62,27 @@ py_library(
 )
 
 py_library(
+    name = "packing_utils",
+    srcs = ["packing_utils.py"],
+    srcs_version = "PY3",
+    deps = [
+        "//grain/_src/core:tree_lib",
+        "//grain/_src/python/dataset",
+        "//grain/_src/python/dataset:stats",
+        "//grain/_src/python/dataset/transformations:packing",
+        "//grain/_src/python/dataset/transformations:packing_concat_then_split",
+        "@pypi//numpy:pkg",
+    ],
+)
+
+py_library(
     name = "dataset",
     srcs = ["dataset.py"],
     srcs_version = "PY3",
     deps = [
         ":batch",
         ":checkpoint",
+        ":packing_utils",
         ":prefetch",
         ":random_map",
         "//grain/_src/core:transforms",

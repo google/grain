@@ -48,6 +48,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     - `device_put`, the PyTorch counterpart of
       `grain.experimental.device_put`, which prefetches elements and copies
       their tensors to a PyTorch device, on a side CUDA stream for GPUs.
+    - `FirstFitPackIterDataset`, `BestFitPackIterDataset` and
+      `ConcatThenSplitIterDataset` that are applied with `pipe` return their
+      packed rows as `torch.Tensor`s, which share the memory of the NumPy
+      arrays that they pack into, instead of NumPy arrays.
 
 * Breaking changes:
 

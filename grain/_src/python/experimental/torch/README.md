@@ -61,6 +61,13 @@ document calls plain Grain. They behave the same except for the following:
     passes the instances of classes defined in `__main__` with `cloudpickle`.
 *   `IterDataset` has a `with_options` method, the method form of
     `grain.experimental.WithOptionsIterDataset`.
+*   Grain's packing datasets, `grain.experimental.FirstFitPackIterDataset`,
+    `BestFitPackIterDataset` and `ConcatThenSplitIterDataset`, return their
+    packed rows as `torch.Tensor`s instead of NumPy arrays when they are applied
+    with `pipe` (or converted with `from_dataset`). The tensors share the memory
+    of the arrays that the packing datasets pack the elements into. A packing
+    dataset that is called on a `grain.experimental.torch` dataset without
+    `pipe` returns NumPy arrays.
 *   `MapDataset.from_dataset` and `IterDataset.from_dataset` give the PyTorch
     defaults to a pipeline that was built with plain Grain.
 *   Iterators implement `state_dict` and `load_state_dict`, so they can be
@@ -94,6 +101,8 @@ These modules have no public names:
 *   `batch.py`: the default `batch_fn`, which is
     `torch.utils.data.default_collate` with element spec inference and support
     for the types registered with `torch.utils._pytree`.
+*   `packing_utils.py`: the dataset that `IterDataset` builds on Grain's packing
+    datasets to return their rows as tensors.
 *   `prefetch.py`: the implementation of `mp_prefetch`.
 
 ## Implementation notes
@@ -104,6 +113,13 @@ These modules have no public names:
     outside. To keep it that way, unwrap a dataset before handing it to plain
     Grain, so that a facade never ends up inside a pipeline or inside another
     facade.
+*   **Packing.** Grain's packing datasets pack the elements into NumPy arrays,
+    and core Grain stays free of PyTorch-specific code. When `IterDataset` wraps
+    a packing dataset, it therefore builds `packing_utils.py`'s
+    `NumpyToTensorIterDataset` on it, which converts the NumPy arrays of each
+    row with `torch.from_numpy`, without copying them when PyTorch allows it.
+    It is a stage of the pipeline like any other, so checkpointing,
+    `mp_prefetch` and the execution statistics work as for the other datasets.
 *   **Optional dependency.** Importing `grain` or `grain.experimental.torch`
     does not import `torch`. The modules import it inside the functions that
     need it, never at module level, and the libraries in `BUILD` do not depend
