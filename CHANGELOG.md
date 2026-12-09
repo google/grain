@@ -99,6 +99,15 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
   * Fixed the bytes-read metric of data sources counting JAX arrays, PyTorch
     tensors and other non-NumPy arrays as 0 bytes. Leaves with an integer
     `nbytes` attribute are now counted by their `nbytes`.
+  * A program that exits while an iterator of an `mp_prefetch` pipeline, or one
+    of its elements, is still alive, for example after leaving the loop early
+    without closing the iterator, no longer prints tracebacks from
+    `SharedMemoryArray.__del__` and `DatasetIterator.__del__`, and no longer
+    leaves the shared memory of the elements for the resource tracker to clean
+    up.
+  * A program that deletes elements of an `mp_prefetch` pipeline right before
+    it exits no longer leaves their shared memory for the resource tracker to
+    clean up. The deletions that were still queued at the exit were dropped.
 
 ## Grain 0.2.19 (November 13, 2026)
 

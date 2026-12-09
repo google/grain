@@ -14,10 +14,13 @@
 """Tests for shared memory array."""
 
 from multiprocessing import shared_memory
+import os
 import platform
+import signal
 import threading
 import time
 from unittest import mock
+import warnings
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -265,6 +268,265 @@ class SharedMemoryArrayTest(parameterized.TestCase):
     for name in names:
       with self.assertRaises(FileNotFoundError):
         shared_memory.SharedMemory(name=name, create=False)
+
+  def test_unlink_blocks_at_exit_unlinks_blocks_of_live_arrays(self):
+    SharedMemoryArray._disable_async_del()
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    shm_arr[:] = 1
+    shm_arr.unlink_on_del()
+    name = shm_arr.metadata.name
+    other_arr = SharedMemoryArray((4,), np.int32)
+    other_arr.unlink_on_del()
+    other_name = other_arr.metadata.name
+    # The block of an array that is deleted before the exit is not unlinked a
+    # second time.
+    del other_arr
+
+    with (
+        mock.patch.object(shared_memory_array, "_exiting", False),
+        mock.patch.object(
+            shared_memory_array,
+            "_del_shm",
+            wraps=shared_memory_array._del_shm,
+        ) as del_shm,
+        mock.patch.object(
+            shared_memory_array,
+            "_unlink_if_exists",
+            wraps=shared_memory_array._unlink_if_exists,
+        ) as unlink_if_exists,
+    ):
+      shared_memory_array._unlink_blocks_at_exit()
+
+      for unlinked_name in (name, other_name):
+        with self.assertRaises(FileNotFoundError):
+          shared_memory.SharedMemory(name=unlinked_name, create=False)
+      # Only the block of the live array is unlinked at exit.
+      self.assertEqual(
+          [c.args[0].name for c in unlink_if_exists.call_args_list], [name]
+      )
+      # The array remains valid, and deleting it only closes the block.
+      np.testing.assert_array_equal(shm_arr, [1, 1, 1, 1])
+      del shm_arr
+      del_shm.assert_called_once_with(mock.ANY, unlink=False)
+      unlink_if_exists.assert_called_once()
+
+  def test_unlink_on_del_after_exit_unlinks_block(self):
+    SharedMemoryArray._disable_async_del()
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    name = shm_arr.metadata.name
+
+    with (
+        mock.patch.object(shared_memory_array, "_exiting", True),
+        mock.patch.object(
+            shared_memory_array,
+            "_del_shm",
+            wraps=shared_memory_array._del_shm,
+        ) as del_shm,
+    ):
+      shm_arr.unlink_on_del()
+
+      with self.assertRaises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name, create=False)
+      del shm_arr
+      del_shm.assert_called_once_with(mock.ANY, unlink=False)
+
+  def test_del_of_non_owning_array_keeps_block_registered(self):
+    SharedMemoryArray._disable_async_del()
+    owner = SharedMemoryArray((4,), np.int32)
+    owner.unlink_on_del()
+    name = owner.metadata.name
+    # Another array of the same block, which does not unlink it.
+    other = SharedMemoryArray.from_metadata(owner.metadata)
+
+    del other
+
+    with mock.patch.object(shared_memory_array, "_exiting", False):
+      shared_memory_array._unlink_blocks_at_exit()
+      with self.assertRaises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name, create=False)
+      del owner
+
+  @absltest.skipUnless(
+      hasattr(os, "register_at_fork"), "Needs `os.register_at_fork`."
+  )
+  def test_forked_child_does_not_unlink_blocks_of_parent_at_exit(self):
+    SharedMemoryArray._disable_async_del()
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    shm_arr.unlink_on_del()
+    name = shm_arr.metadata.name
+    self.assertIn(name, shared_memory_array._blocks_to_unlink)
+
+    # This process has threads, so the child only does what cannot block on a
+    # lock that another thread held at the fork: it checks that it has no
+    # blocks to unlink at exit, and exits without running exit handlers.
+    with warnings.catch_warnings():
+      warnings.simplefilter("ignore", DeprecationWarning)  # Fork with threads.
+      pid = os.fork()
+    if pid == 0:
+      try:
+        exit_code = 1 if shared_memory_array._blocks_to_unlink else 0
+      except BaseException:  # pylint: disable=broad-exception-caught
+        exit_code = 2
+      os._exit(exit_code)
+    deadline = time.monotonic() + 60
+    exited_pid, status = os.waitpid(pid, os.WNOHANG)
+    while exited_pid == 0 and time.monotonic() < deadline:
+      time.sleep(0.01)
+      exited_pid, status = os.waitpid(pid, os.WNOHANG)
+    if exited_pid == 0:
+      os.kill(pid, signal.SIGKILL)
+      os.waitpid(pid, 0)
+      self.fail("The forked child did not exit.")
+
+    self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+    shared_memory.SharedMemory(name=name, create=False).close()
+    del shm_arr
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(name=name, create=False)
+
+  @parameterized.parameters(
+      # The module sets its globals to `None` in two passes: those that start
+      # with an underscore, then the others.
+      "_del_shm",
+      "mmap",
+      "SharedMemoryArray",
+  )
+  def test_del_does_nothing_when_module_is_torn_down(self, cleared_name):
+    SharedMemoryArray._disable_async_del()
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    shm_arr.unlink_on_del()
+    name = shm_arr.metadata.name
+    module_globals = dict(vars(shared_memory_array))
+    module_globals[cleared_name] = None
+
+    with mock.patch.object(shared_memory_array, "_del_shm") as del_shm:
+      shm_arr.__del__(module_globals=module_globals)
+      del_shm.assert_not_called()
+
+    shared_memory.SharedMemory(name=name, create=False).close()
+    del shm_arr
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(name=name, create=False)
+
+  def test_del_does_nothing_when_interpreter_is_finalizing(self):
+    SharedMemoryArray._disable_async_del()
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    shm_arr.unlink_on_del()
+    name = shm_arr.metadata.name
+
+    with mock.patch.object(shared_memory_array, "_del_shm") as del_shm:
+      shm_arr.__del__(is_finalizing=lambda: True)
+      del_shm.assert_not_called()
+
+    self.assertIsNotNone(shared_memory.SharedMemory(name=name, create=False))
+    del shm_arr
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(name=name, create=False)
+
+  def test_del_closes_block_when_async_pool_is_terminated(self):
+    SharedMemoryArray._disable_async_del()
+    SharedMemoryArray.enable_async_del(num_threads=1)
+    self.addCleanup(SharedMemoryArray._disable_async_del)
+    assert SharedMemoryArray._del_thread_pool is not None
+    # The pool rejects the deletion, which then runs in `__del__`.
+    SharedMemoryArray._del_thread_pool.terminate()
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    shm_arr.unlink_on_del()
+    name = shm_arr.metadata.name
+
+    del shm_arr
+
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(name=name, create=False)
+
+  def test_del_closes_block_after_exit_finalizer_of_async_pool(self):
+    SharedMemoryArray._disable_async_del()
+    SharedMemoryArray.enable_async_del(num_threads=1)
+    self.addCleanup(SharedMemoryArray._disable_async_del)
+    del_pool = SharedMemoryArray._del_thread_pool
+    assert del_pool is not None
+    shm_arr = SharedMemoryArray((4,), np.int32)
+    shm_arr.unlink_on_del()
+    name = shm_arr.metadata.name
+
+    with mock.patch.object(shared_memory_array, "_exiting", False):
+      # As when the interpreter exits: `_unlink_blocks_at_exit` runs, then the
+      # exit finalizer of the pool stops it without leaving the `RUN` state,
+      # so the pool would accept the deletion and never run it.
+      shared_memory_array._unlink_blocks_at_exit()
+      del_pool._terminate()  # pylint: disable=protected-access  # pyrefly: ignore[missing-attribute]
+
+      with mock.patch.object(
+          shared_memory_array, "_del_shm", wraps=shared_memory_array._del_shm
+      ) as del_shm:
+        del shm_arr
+        del_shm.assert_called_once_with(mock.ANY, unlink=False)
+
+    with self.assertRaises(FileNotFoundError):
+      shared_memory.SharedMemory(name=name, create=False)
+
+  @parameterized.named_parameters(
+      # The pool drops the queued deletion when it is terminated.
+      ("pool_is_terminated", True),
+      # The queued deletion still runs.
+      ("pool_is_closed", False),
+  )
+  def test_exit_unlinks_block_of_queued_async_deletion(self, terminate_pool):
+    SharedMemoryArray._disable_async_del()
+    SharedMemoryArray.enable_async_del(num_threads=1)
+    self.addCleanup(SharedMemoryArray._disable_async_del)
+    del_pool = SharedMemoryArray._del_thread_pool
+    assert del_pool is not None
+    # Keeps the only thread of the pool busy, so that the deletion stays queued.
+    thread_is_busy = threading.Event()
+    release_thread = threading.Event()
+    self.addCleanup(release_thread.set)
+
+    def occupy_thread():
+      thread_is_busy.set()
+      release_thread.wait(timeout=60)
+
+    del_pool.apply_async(occupy_thread)
+    self.assertTrue(thread_is_busy.wait(timeout=60))
+    errors: list[Exception] = []
+    close_shm_async = SharedMemoryArray.close_shm_async
+
+    def record_error(shm, unlink):
+      try:
+        close_shm_async(shm, unlink)
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        errors.append(e)
+
+    with (
+        mock.patch.object(shared_memory_array, "_exiting", False),
+        mock.patch.object(
+            SharedMemoryArray, "close_shm_async", side_effect=record_error
+        ),
+        mock.patch.object(
+            shared_memory_array,
+            "_unlink_if_exists",
+            wraps=shared_memory_array._unlink_if_exists,
+        ) as unlink_if_exists,
+    ):
+      metadata = _create_and_delete_shm()
+
+      # As when the interpreter exits.
+      shared_memory_array._unlink_blocks_at_exit()
+      if terminate_pool:
+        del_pool.terminate()
+      else:
+        del_pool.close()
+      release_thread.set()
+      del_pool.join()
+
+      with self.assertRaises(FileNotFoundError):
+        shared_memory.SharedMemory(name=metadata.name, create=False)
+      # A deletion that still runs does not unlink the block a second time.
+      self.assertEmpty(errors)
+      self.assertEqual(
+          [c.args[0].name for c in unlink_if_exists.call_args_list],
+          [metadata.name],
+      )
 
   def test_advanced_indexing_returns_numpy_array(self):
     shm_arr = SharedMemoryArray((10, 2), np.int32)
