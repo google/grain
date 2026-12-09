@@ -108,6 +108,11 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
   * A program that deletes elements of an `mp_prefetch` pipeline right before
     it exits no longer leaves their shared memory for the resource tracker to
     clean up. The deletions that were still queued at the exit were dropped.
+  * Fixed restoring a `grain.experimental.ElasticIterator` over a mixture of
+    named datasets (`IterDataset.mix` with a dict) with a different shard count
+    after a dataset was added to or removed from the mixture. Datasets are now
+    matched by name, as when the shard count is unchanged: an added dataset
+    starts from its beginning and the state of a removed one is ignored.
 
 ## Grain 0.2.19 (November 13, 2026)
 

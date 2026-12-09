@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import collections
 import contextlib
 import itertools
 import platform
@@ -765,6 +766,21 @@ class ElasticIterDatasetTest(parameterized.TestCase):
     )
     return mix_transform.MixedIterDataset([ds1, ds2], proportions=[1, 1])
 
+  def _create_named_mixed_datasource(self, weights, cycle_length=2):
+    # Dataset `a` is [0, 100), `b` is [100, 200) and `c` is [200, 300), each
+    # sharded like `_create_sharded_datasource`.
+    parents = {}
+    for key in weights:
+      start = 100 * "abc".index(key)
+      datasource_ds = [
+          dataset.MapDataset.range(i + start, start + 100, 25).to_iter_dataset()
+          for i in range(25)
+      ]
+      parents[key] = interleave.InterleaveIterDataset(
+          datasource_ds, cycle_length=cycle_length
+      )
+    return mix_transform.MixedIterDataset(parents, proportions=weights)
+
   def _unzip_and_flatten_zipped_elements(self, actual_elements):
     flat_x = []
     flat_y = []
@@ -844,6 +860,53 @@ class ElasticIterDatasetTest(parameterized.TestCase):
     self._restore_elastic_iterators(temp_dir.full_path, new_elastic_iterators)
     actual_elements.extend(self._consume_remaining(new_elastic_iterators))
     self._flatten_and_assert_equal(actual_elements, all_elements)
+
+  @parameterized.named_parameters(
+      ("key_added_scale_down", {"a": 1, "b": 1, "c": 1}, 2),
+      ("key_added_scale_up", {"a": 1, "b": 1, "c": 1}, 10),
+      ("key_removed_scale_down", {"a": 1}, 2),
+      ("key_removed_scale_up", {"a": 1}, 10),
+  )
+  def test_mix_checkpointing_with_changed_named_datasets(
+      self, new_weights, new_shard_count
+  ):
+    global_batch_size = 10
+    temp_dir = self.create_tempdir()
+    ds = self._create_named_mixed_datasource({"a": 1, "b": 1})
+    elastic_iterators = self._create_iterators(ds, 5, global_batch_size)
+    # Each host reads 9 elements of each dataset. With a cycle length of 2, it
+    # saves 2 finished shards, 1 partly read and 2 unread per dataset.
+    saved_batches = self._consume_elements(elastic_iterators, 45)
+    self._save_elastic_iterators(temp_dir.full_path, elastic_iterators)
+
+    new_ds = self._create_named_mixed_datasource(new_weights)
+    new_elastic_iterators = self._create_iterators(
+        new_ds, new_shard_count, global_batch_size
+    )
+    self._restore_elastic_iterators(temp_dir.full_path, new_elastic_iterators)
+    restored_batches = self._consume_remaining(new_elastic_iterators)
+
+    saved = np.concatenate(saved_batches).tolist()
+    restored = np.concatenate(restored_batches).tolist()
+    # A removed dataset is no longer read and an added one is.
+    self.assertEqual({"abc"[e // 100] for e in restored}, set(new_weights))
+    # A dataset that stays in the mixture resumes where it stopped and an added
+    # one starts from its beginning: every shard is read in order, once.
+    positions = collections.defaultdict(list)
+    for element in saved + restored:
+      position, shard = divmod(element % 100, 25)
+      positions[("abc"[element // 100], shard)].append(position)
+    for shard_positions in positions.values():
+      self.assertEqual(shard_positions, list(range(len(shard_positions))))
+    # Each new host reads until one of its datasets runs out. A dataset has 4
+    # elements in each shard.
+    for host in range(new_shard_count):
+      host_shards = range(host, 25, new_shard_count)
+      num_read_by_dataset = [
+          sum(len(positions[(key, shard)]) for shard in host_shards)
+          for key in new_weights
+      ]
+      self.assertIn(4 * len(host_shards), num_read_by_dataset)
 
   def test_close_closes_underlying_iterator(self):
     ds = self._create_mixed_datasource()
