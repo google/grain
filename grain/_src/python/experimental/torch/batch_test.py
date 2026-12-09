@@ -19,7 +19,11 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import cloudpickle
+from grain._src.python import options
 from grain._src.python.dataset import base
+from grain._src.python.dataset import dataset
+from grain._src.python.dataset.transformations import prefetch
+from grain._src.python.dataset.transformations import process_prefetch
 from grain._src.python.experimental.torch import batch as torch_batch
 import numpy as np
 
@@ -69,6 +73,14 @@ class _Pair(NamedTuple):
 
 
 if torch_lib is not None:
+
+  class _DispatchTensor(torch_lib.Tensor):
+    """A tensor subclass that overrides `__torch_dispatch__`."""
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+      raise NotImplementedError(func)
+
   torch_pytree.register_dataclass(_Sample)
   torch_pytree.register_dataclass(_RegisteredSampleSubclass)
   torch_pytree.register_constant(_Constant)
@@ -304,6 +316,453 @@ class DefaultCollateTest(parameterized.TestCase):
     batch = collate([_Sample(torch_lib.zeros(2), i) for i in range(2)])
 
     self.assertIsInstance(batch, _Sample)
+
+
+@absltest.skipIf(torch_lib is None, "PyTorch is not available.")
+class PinnedMemoryCollateTest(parameterized.TestCase):
+  """Tests collating into pinned memory with mocks, so that it runs on a CPU.
+
+  Pinned memory needs CUDA. `torch.empty(..., pin_memory=True)` and
+  `torch.Tensor.pin_memory` are replaced by functions that record the tensors
+  that they return, in ordinary memory.
+  """
+
+  # pylint: disable=protected-access
+
+  def setUp(self):
+    super().setUp()
+    self.device = torch_lib.device("cuda", 1)
+    # The ids of the tensors that are allocated in "pinned memory".
+    self.pinned_ids = set()
+    self.empty_calls = []
+    real_empty = torch_lib.empty
+
+    def empty(*args, pin_memory=False, **kwargs):
+      self.empty_calls.append((args, dict(kwargs, pin_memory=pin_memory)))
+      out = real_empty(*args, **kwargs)
+      if pin_memory:
+        self.pinned_ids.add(id(out))
+      return out
+
+    def pin_memory(tensor):
+      pinned = tensor.clone()
+      self.pinned_ids.add(id(pinned))
+      return pinned
+
+    self.cuda_device = self.enter_context(
+        mock.patch.object(torch_lib.cuda, "device")
+    )
+    self.enter_context(mock.patch.object(torch_lib, "empty", empty))
+    # A plain function, so that it is bound to the tensor like a method.
+    self.enter_context(
+        mock.patch.object(torch_lib.Tensor, "pin_memory", pin_memory)
+    )
+
+  def assert_tensors_pinned(self, batch: Any) -> None:
+    leaves = [
+        x
+        for x in torch_pytree.tree_leaves(batch)
+        if isinstance(x, torch_lib.Tensor)
+    ]
+    self.assertNotEmpty(leaves)
+    for leaf in leaves:
+      self.assertIn(id(leaf), self.pinned_ids, leaf)
+
+  @parameterized.named_parameters(
+      ("tensors", lambda i: torch_lib.full((2,), i)),
+      ("numbers", lambda i: i),
+      ("floats", float),
+      ("numpy_scalars", np.float32),
+      ("arrays", lambda i: np.full((2,), i)),
+      ("tuple", lambda i: (torch_lib.full((2,), i), i)),
+      ("dict", lambda i: {"a": torch_lib.full((2,), i), "b": [i, i]}),
+      ("named_tuple", lambda i: _Pair(torch_lib.full((2,), i), i)),
+      ("registered_dataclass", lambda i: _Sample(np.full((3,), i), i)),
+      (
+          "nested_registered_types",
+          lambda i: {"sample": _Sample(_Pair(i, [i]), {"x": i}), "id": i},
+      ),
+  )
+  def test_collates_into_pinned_memory(self, make):
+    elements = [make(i) for i in range(3)]
+    collate = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)
+
+    batch = collate(elements)
+
+    _assert_same(self, batch, torch_batch.default_collate(elements))
+    self.assert_tensors_pinned(batch)
+    # Pinned memory is allocated with `device` as the current CUDA device.
+    self.cuda_device.assert_called_once_with(self.device)
+
+  def test_stacks_tensors_into_pinned_output_without_copy(self):
+    elements = [
+        torch_lib.full((2, 3), i, dtype=torch_lib.int16) for i in range(4)
+    ]
+    with mock.patch.object(torch_lib, "stack", wraps=torch_lib.stack) as stack:
+      batch = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(
+          elements
+      )
+
+    self.assertEqual(
+        self.empty_calls,
+        [(
+            ((4, 2, 3),),
+            {"dtype": torch_lib.int16, "device": "cpu", "pin_memory": True},
+        )],
+    )
+    stack.assert_called_once_with(elements, 0, out=batch)
+    self.assertIn(id(batch), self.pinned_ids)
+    self.assertTrue(torch_lib.equal(batch, torch_lib.stack(elements)))
+
+  def test_stacks_tensors_into_promoted_dtype(self):
+    elements = [
+        torch_lib.ones(2, dtype=torch_lib.int32),
+        torch_lib.ones(2, dtype=torch_lib.float32),
+    ]
+
+    batch = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(
+        elements
+    )
+
+    self.assertEqual(batch.dtype, torch_lib.float32)
+    self.assertIn(id(batch), self.pinned_ids)
+    self.assertTrue(torch_lib.equal(batch, torch_lib.stack(elements)))
+
+  def test_rejects_tensors_of_different_shapes(self):
+    elements = [torch_lib.zeros(2), torch_lib.zeros(3)]
+
+    with self.assertRaisesRegex(RuntimeError, "stack expects each tensor"):
+      torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(elements)
+
+  @parameterized.named_parameters(
+      (
+          "quantized",
+          lambda: torch_lib.quantize_per_tensor(
+              torch_lib.ones(2), 0.1, 0, torch_lib.quint8
+          ),
+      ),
+      ("meta", lambda: torch_lib.ones(2, device="meta")),
+  )
+  def test_does_not_pin_tensors_that_are_not_dense_cpu_tensors(self, make):
+    elements = [make() for _ in range(2)]
+
+    batch = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(
+        elements
+    )
+
+    expected = torch_batch.default_collate(elements)
+    self.assertIs(type(batch), type(expected))
+    self.assertEqual(batch.device, expected.device)
+    self.assertEqual(batch.shape, expected.shape)
+    self.assertEqual(batch.dtype, expected.dtype)
+    self.assertEmpty(self.pinned_ids)
+
+  def test_does_not_pin_tensors_of_subclass_overriding_torch_dispatch(self):
+    from torch.utils.data._utils import collate as torch_collate  # pylint: disable=g-import-not-at-top
+
+    elements = [
+        torch_lib.ones(2),
+        torch_lib.Tensor._make_subclass(_DispatchTensor, torch_lib.ones(2)),
+    ]
+    # Such a tensor is not stacked here: `_DispatchTensor` does not implement
+    # its operations.
+    with mock.patch.object(
+        torch_collate, "collate_tensor_fn", autospec=True
+    ) as collate_tensor_fn:
+      batch = torch_batch._collate_tensor_fn_pinned(elements)
+
+    collate_tensor_fn.assert_called_once_with(elements, collate_fn_map=None)
+    self.assertIs(batch, collate_tensor_fn.return_value)
+    self.assertEmpty(self.empty_calls)
+
+  @parameterized.named_parameters(
+      ("sparse", lambda: torch_lib.ones(2).to_sparse(), "sparse"),
+      (
+          "nested",
+          lambda: torch_lib.nested.nested_tensor([torch_lib.ones(2)]),
+          "nested",
+      ),
+  )
+  def test_rejects_tensors_as_default_collate_does(self, make, regex):
+    elements = [make() for _ in range(2)]
+
+    with self.assertRaisesRegex(RuntimeError, regex):
+      torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(elements)
+    self.assertEmpty(self.pinned_ids)
+
+  def test_pins_tensors_that_require_grad_without_grad_mode(self):
+    elements = [torch_lib.ones(2, requires_grad=True) for _ in range(2)]
+
+    with torch_lib.no_grad():
+      batch = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(
+          elements
+      )
+
+    self.assertFalse(batch.requires_grad)
+    self.assertIn(id(batch), self.pinned_ids)
+    self.assertEqual(batch.tolist(), [[1.0, 1.0], [1.0, 1.0]])
+
+  def test_allocates_pinned_memory_on_cpu_with_another_default_device(self):
+    elements = [{"a": torch_lib.full((2,), i), "b": i} for i in range(2)]
+    collate = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)
+
+    with torch_lib.device("meta"):
+      batch = collate(elements)
+      expected = torch_batch.default_collate(elements)
+
+    self.assertEqual(batch["a"].device.type, "cpu")
+    self.assertIn(id(batch["a"]), self.pinned_ids)
+    self.assertEqual(batch["a"].tolist(), [[0, 0], [1, 1]])
+    # The default collate function creates the tensors of scalars on the
+    # default device, which cannot be pinned.
+    self.assertEqual(batch["b"].device, expected["b"].device)
+    self.assertNotIn(id(batch["b"]), self.pinned_ids)
+
+  def test_does_not_pin_tensors_that_require_grad(self):
+    elements = [torch_lib.zeros(2, requires_grad=True) for _ in range(2)]
+
+    batch = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)(
+        elements
+    )
+
+    self.assertTrue(batch.requires_grad)
+    self.assertEmpty(self.pinned_ids)
+
+  def test_keeps_collate_fns_of_users(self):
+    from torch.utils.data._utils import collate as torch_collate  # pylint: disable=g-import-not-at-top
+
+    def collate_unregistered(batch, *, collate_fn_map=None):
+      del collate_fn_map
+      return [e.label for e in batch]
+
+    collate_fn_map = {
+        **torch_collate.default_collate_fn_map,
+        _Unregistered: collate_unregistered,
+    }
+
+    pinned_map = torch_batch._pinned_collate_fn_map(
+        torch_collate, collate_fn_map
+    )
+
+    self.assertEqual(list(pinned_map), list(collate_fn_map))
+    self.assertIs(pinned_map[_Unregistered], collate_unregistered)
+    self.assertIs(
+        pinned_map[torch_lib.Tensor], torch_batch._collate_tensor_fn_pinned
+    )
+
+  def test_default_collate_does_not_pin(self):
+    batch = torch_batch.default_collate(
+        [{"a": torch_lib.zeros(2), "b": i} for i in range(2)]
+    )
+
+    self.assertEqual(batch["b"].tolist(), [0, 1])
+    self.assertEmpty(self.pinned_ids)
+    self.assertEmpty(self.empty_calls)
+    self.cuda_device.assert_not_called()
+
+  def test_does_not_pin_in_worker_process(self):
+    collate = torch_batch._TorchDefaultCollate(pin_memory_device=self.device)
+    with mock.patch.object(
+        process_prefetch, "is_in_worker_process", return_value=True
+    ):
+      batch = collate([{"a": torch_lib.zeros(2), "b": i} for i in range(2)])
+
+    self.assertEqual(batch["b"].tolist(), [0, 1])
+    self.assertEmpty(self.pinned_ids)
+    self.cuda_device.assert_not_called()
+
+  def test_pinned_collate_is_picklable(self):
+    collate = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(
+            torch_batch._TorchDefaultCollate(pin_memory_device=self.device)
+        )
+    )
+
+    self.assertEqual(collate.pin_memory_device, self.device)
+
+
+@absltest.skipIf(torch_lib is None, "PyTorch is not available.")
+class PinnedMemoryOutputTest(parameterized.TestCase):
+
+  # pylint: disable=protected-access
+
+  def setUp(self):
+    super().setUp()
+    self.device = torch_lib.device("cuda", 1)
+
+  @parameterized.named_parameters(
+      ("map", lambda: dataset.MapDataset.range(4), torch_batch.BatchMapDataset),
+      (
+          "iter",
+          lambda: dataset.MapDataset.range(4).to_iter_dataset(),
+          torch_batch.BatchIterDataset,
+      ),
+  )
+  def test_enable_replaces_default_collate(self, make_parent, batch_cls):
+    ds = batch_cls(make_parent(), 2, batch_fn=torch_batch.default_collate)
+
+    ds.enable_pinned_memory_output(self.device, max_buffered_batches=0)
+
+    batch_fn: Any = ds._batch_fn
+    self.assertIs(type(batch_fn), torch_batch._TorchDefaultCollate)
+    self.assertEqual(batch_fn.pin_memory_device, self.device)
+    # The default collate function is shared by all the datasets.
+    self.assertIsNone(torch_batch.default_collate.pin_memory_device)
+    # The class has the name of the plain Grain class, e.g. in `__str__`.
+    self.assertEqual(type(ds).__name__, batch_cls.__base__.__name__)
+    self.assertIsInstance(ds, torch_batch.SupportsPinnedMemoryOutput)
+
+  def test_enable_keeps_other_batch_fns(self):
+    batch_fn = mock.Mock()
+    ds = torch_batch.BatchMapDataset(
+        dataset.MapDataset.range(4), 2, batch_fn=batch_fn
+    )
+
+    ds.enable_pinned_memory_output(self.device, max_buffered_batches=0)
+
+    self.assertIs(ds._batch_fn, batch_fn)
+    batch_fn.assert_not_called()
+
+  @parameterized.named_parameters(
+      ("batch", lambda ds: ds),
+      ("to_iter_dataset", lambda ds: ds.to_iter_dataset()),
+      ("shuffle", lambda ds: ds.shuffle(seed=0)),
+      ("slice", lambda ds: ds[1:]),
+      ("repeat", lambda ds: ds.repeat(2)),
+      (
+          "with_options_and_thread_prefetch",
+          lambda ds: prefetch.ThreadPrefetchIterDataset(
+              dataset.WithOptionsIterDataset(
+                  ds.to_iter_dataset(), base.DatasetOptions()
+              ),
+              prefetch_buffer_size=2,
+          ),
+      ),
+  )
+  def test_enables_through_element_preserving_datasets(self, transform):
+    batched = torch_batch.BatchMapDataset(
+        dataset.MapDataset.range(8), 2, batch_fn=torch_batch.default_collate
+    )
+
+    torch_batch.maybe_enable_pinned_memory_output(
+        transform(batched), self.device, max_buffered_batches=1000
+    )
+
+    batch_fn: Any = batched._batch_fn
+    self.assertEqual(batch_fn.pin_memory_device, self.device)
+
+  @parameterized.named_parameters(
+      ("no_buffer", lambda ds: ds.shuffle(seed=0)[1:].repeat(2), 0, True),
+      (
+          "to_iter_dataset_without_threads",
+          lambda ds: ds.to_iter_dataset(options.ReadOptions(num_threads=0)),
+          0,
+          True,
+      ),
+      (
+          "to_iter_dataset_buffer_within_limit",
+          lambda ds: ds.to_iter_dataset(
+              options.ReadOptions(prefetch_buffer_size=4)
+          ),
+          4,
+          True,
+      ),
+      (
+          "to_iter_dataset_buffer_over_limit",
+          lambda ds: ds.to_iter_dataset(
+              options.ReadOptions(prefetch_buffer_size=5)
+          ),
+          4,
+          False,
+      ),
+      (
+          "to_iter_dataset_default_buffer",
+          lambda ds: ds.to_iter_dataset(),
+          4,
+          False,
+      ),
+      (
+          "buffers_add_up_within_limit",
+          lambda ds: prefetch.ThreadPrefetchIterDataset(
+              ds.to_iter_dataset(options.ReadOptions(prefetch_buffer_size=2)),
+              prefetch_buffer_size=2,
+          ),
+          4,
+          True,
+      ),
+      (
+          "buffers_add_up_over_limit",
+          lambda ds: prefetch.ThreadPrefetchIterDataset(
+              ds.to_iter_dataset(options.ReadOptions(prefetch_buffer_size=3)),
+              prefetch_buffer_size=2,
+          ),
+          4,
+          False,
+      ),
+  )
+  def test_limits_buffered_batches(
+      self, transform, max_buffered_batches, enabled
+  ):
+    batched = torch_batch.BatchMapDataset(
+        dataset.MapDataset.range(8), 2, batch_fn=torch_batch.default_collate
+    )
+
+    torch_batch.maybe_enable_pinned_memory_output(
+        transform(batched),
+        self.device,
+        max_buffered_batches=max_buffered_batches,
+    )
+
+    batch_fn: Any = batched._batch_fn
+    self.assertEqual(
+        batch_fn.pin_memory_device, self.device if enabled else None
+    )
+
+  def test_autotuned_buffer_is_unbounded(self):
+    batched = torch_batch.BatchMapDataset(
+        dataset.MapDataset.range(8), 2, batch_fn=torch_batch.default_collate
+    )
+    # An autotuned size is not an `int`, and can grow.
+    autotuned_size = mock.Mock()
+    ds = prefetch.ThreadPrefetchIterDataset(
+        batched.to_iter_dataset(options.ReadOptions(num_threads=0)),
+        prefetch_buffer_size=2,
+    )
+    ds._prefetch_buffer_size = autotuned_size
+
+    torch_batch.maybe_enable_pinned_memory_output(
+        ds, self.device, max_buffered_batches=1000
+    )
+
+    self.assertIs(batched._batch_fn, torch_batch.default_collate)
+
+  @parameterized.named_parameters(
+      ("map", lambda ds: ds.map(lambda x: x)),
+      ("filter", lambda ds: ds.filter(lambda x: True)),
+      (
+          "thread_prefetch_subclass",
+          lambda ds: type(
+              "_Subclass", (prefetch.ThreadPrefetchIterDataset,), {}
+          )(ds.to_iter_dataset(), prefetch_buffer_size=2),
+      ),
+  )
+  def test_stops_at_other_datasets(self, transform):
+    batched = torch_batch.BatchMapDataset(
+        dataset.MapDataset.range(8), 2, batch_fn=torch_batch.default_collate
+    )
+
+    torch_batch.maybe_enable_pinned_memory_output(
+        transform(batched), self.device, max_buffered_batches=1000
+    )
+
+    self.assertIs(batched._batch_fn, torch_batch.default_collate)
+
+  def test_ignores_datasets_without_batch(self):
+    ds = dataset.MapDataset.range(8).to_iter_dataset()
+
+    torch_batch.maybe_enable_pinned_memory_output(
+        ds, self.device, max_buffered_batches=1000
+    )
 
 
 if __name__ == "__main__":

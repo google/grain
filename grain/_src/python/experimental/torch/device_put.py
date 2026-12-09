@@ -20,6 +20,7 @@ from typing import Any, TypeVar, overload
 
 from grain._src.python.dataset import dataset
 from grain._src.python.dataset.transformations import prefetch
+from grain._src.python.experimental.torch import batch as torch_batch
 from grain._src.python.experimental.torch import dataset as torch_dataset
 
 T = TypeVar("T")
@@ -42,7 +43,9 @@ class _ToDevice:
 
   It runs in the thread that prefetches the elements. A copy to a CUDA device
   runs on a stream of its own, from pinned memory, so that it overlaps with the
-  computation on the current stream of the main thread.
+  computation on the current stream of the main thread. CPU tensors that are not
+  pinned yet, such as batches that are not collated into pinned memory, are
+  copied to pinned memory first.
   """
 
   def __init__(self, device: Any):
@@ -57,7 +60,7 @@ class _ToDevice:
       return pytree.tree_map_only(torch.Tensor, lambda x: x.to(device), element)
 
     def to_cuda(x: Any) -> Any:
-      if x.device.type == "cpu":
+      if x.device.type == "cpu" and not x.is_pinned():
         x = x.pin_memory()
       return x.to(device, non_blocking=True)
 
@@ -173,16 +176,39 @@ def device_put(
 ) -> dataset.IterDataset[T]:
   """Returns a dataset that prefetches the elements of ``ds`` to ``device``.
 
-  The PyTorch counterpart of ``grain.experimental.device_put``. The elements
-  go through two buffers, each filled by a thread of its own:
+  The PyTorch counterpart of ``grain.experimental.device_put``, with the same
+  arguments. The elements go through two buffers, each filled by a thread of
+  its own:
 
   1. A buffer of ``cpu_buffer_size`` elements, as they come from ``ds``.
   2. A buffer of ``device_buffer_size`` elements, with their tensors copied to
-     ``device`` with ``torch.Tensor.to``.
+     ``device`` with ``torch.Tensor.to``. The copies run in the thread that
+     fills this buffer, which does nothing else.
 
   For a CUDA device, the tensors are copied from pinned memory on a CUDA
-  stream of their own, so that the copies overlap with the computation on the
-  current stream. The other leaves of the elements are left as they are.
+  stream of their own, so that the copy of the next elements overlaps with the
+  computation on the current stream of the thread that gets the elements. The
+  other leaves of the elements are left as they are. With a
+  ``device_buffer_size`` of 0, there is no second buffer: the copies run in the
+  thread that gets the elements, still on their own CUDA stream, and do not
+  overlap with its computation.
+
+  For a CUDA device, ``device_put`` also makes the batches of ``ds`` be
+  collated into pinned memory, so that they are not copied to pinned memory
+  before being copied to the device. It does so if ``ds`` is a ``batch`` with
+  the default ``batch_fn`` of ``grain.experimental.torch``, possibly followed
+  by ``to_iter_dataset``, ``shuffle``, ``slice``, ``repeat``, ``with_options``
+  or a prefetch in threads, which output the batches unchanged. It changes that
+  ``batch`` in place, so other pipelines that are built on it get pinned batches
+  too. Since pinned memory cannot be swapped out, it does not do so if the
+  prefetch buffers between the ``batch`` and ``ds`` can hold more than
+  ``cpu_buffer_size`` batches, e.g. after ``to_iter_dataset`` with its default
+  ``ReadOptions``, whose buffer holds up to 500 elements: lower their
+  ``prefetch_buffer_size``, or call ``batch`` after ``to_iter_dataset``, to get
+  pinned batches. Batches that are collated in ``mp_prefetch`` worker processes
+  are not pinned, since pinned memory is pinned only in the process that
+  allocates it: they are copied to pinned memory in the main process, as are
+  the elements of other datasets.
 
   Example usage::
 
@@ -202,7 +228,8 @@ def device_put(
       ``device_put``, as set by ``torch.cuda.set_device``. Set it before calling
       ``device_put``.
     cpu_buffer_size: The number of elements to prefetch before the copy.
-    device_buffer_size: The number of elements to prefetch on the device.
+    device_buffer_size: The number of elements to prefetch on the device. Use at
+      least 1 for the copies to run in a thread of their own.
 
   Returns:
     A dataset of the elements with their tensors on ``device``: a
@@ -223,6 +250,15 @@ def device_put(
     # and the tensors that they return have a device with an index, which
     # `_RecordStream` compares to `device`.
     device = torch.device("cuda", torch.cuda.current_device())
+  if device.type == "cuda" and torch.cuda.is_available():
+    # Batches that are collated in this process are then allocated in pinned
+    # memory, which `_ToDevice` copies from without pinning them first. The
+    # batches in the buffers before the copy are all pinned, so they are
+    # limited to about twice `cpu_buffer_size`, as `DataLoader` pins about
+    # `prefetch_factor * num_workers` batches.
+    torch_batch.maybe_enable_pinned_memory_output(
+        ds, device, max_buffered_batches=cpu_buffer_size
+    )
   inner = (
       ds._inner  # pylint: disable=protected-access
       if isinstance(ds, torch_dataset.IterDataset)

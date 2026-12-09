@@ -24,8 +24,11 @@ import grain
 import multiprocessing as mp
 from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
+from grain._src.python.dataset.transformations import prefetch
+from grain._src.python.experimental.torch import batch as torch_batch
 from grain._src.python.experimental.torch import device_put as device_put_lib
 import grain.experimental.torch as grain_torch
+import numpy as np
 
 torch_lib: Any = None
 torch_pytree: Any = None
@@ -221,6 +224,7 @@ class DevicePutCudaTest(parameterized.TestCase):
     device = torch_lib.device("cuda", 3)
     tensor = mock.create_autospec(torch_lib.Tensor, instance=True)
     tensor.device = torch_lib.device("cpu")
+    tensor.is_pinned.return_value = False
     pinned_tensor = tensor.pin_memory.return_value
     with (
         mock.patch.object(torch_lib.cuda, "device") as cuda_device,
@@ -239,6 +243,22 @@ class DevicePutCudaTest(parameterized.TestCase):
     copy_stream.assert_called_once_with(device)
     cuda_stream.assert_called_once_with(copy_stream.return_value)
     copy_stream.return_value.synchronize.assert_called_once()
+
+  def test_copy_does_not_pin_tensors_that_are_pinned(self):
+    device = torch_lib.device("cuda", 3)
+    tensor = mock.create_autospec(torch_lib.Tensor, instance=True)
+    tensor.device = torch_lib.device("cpu")
+    tensor.is_pinned.return_value = True
+    with (
+        mock.patch.object(torch_lib.cuda, "device"),
+        mock.patch.object(torch_lib.cuda, "stream"),
+        mock.patch.object(device_put_lib, "_copy_stream"),
+    ):
+      element = device_put_lib._ToDevice(device)({"tensor": tensor})
+
+    self.assertEqual(element, {"tensor": tensor.to.return_value})
+    tensor.pin_memory.assert_not_called()
+    tensor.to.assert_called_once_with(device, non_blocking=True)
 
   def test_copy_does_not_pin_tensors_on_a_gpu(self):
     device = torch_lib.device("cuda", 3)
@@ -357,6 +377,119 @@ class DevicePutCudaTest(parameterized.TestCase):
       copy.record_stream.assert_called_once_with(current_stream.return_value)
     current_stream.assert_called_with(device)
 
+  def _batched(self) -> grain_torch.MapDataset:
+    return grain_torch.MapDataset.range(8).map(_make_element).batch(4)
+
+  def _pin_memory_device(self, batched: Any) -> Any:
+    """Returns the device that the batches of `batched` are pinned for."""
+    self.assertIsInstance(
+        batched._inner,
+        (torch_batch.BatchMapDataset, torch_batch.BatchIterDataset),
+    )
+    batch_fn: Any = batched._inner._batch_fn
+    return batch_fn.pin_memory_device
+
+  @parameterized.named_parameters(
+      (
+          "to_iter_dataset",
+          lambda ds: ds.to_iter_dataset(
+              grain.ReadOptions(prefetch_buffer_size=4)
+          ),
+      ),
+      (
+          "to_iter_dataset_without_threads",
+          lambda ds: ds.to_iter_dataset(grain.ReadOptions(num_threads=0)),
+      ),
+      (
+          "shuffle_and_with_options",
+          lambda ds: ds.shuffle(seed=0)
+          .to_iter_dataset(grain.ReadOptions(prefetch_buffer_size=2))
+          .with_options(grain_torch.DatasetOptions()),
+      ),
+      (
+          "plain_grain_dataset",
+          lambda ds: prefetch.ThreadPrefetchIterDataset(
+              ds.to_iter_dataset(grain.ReadOptions(prefetch_buffer_size=2)),
+              prefetch_buffer_size=2,
+          ),
+      ),
+      (
+          "plain_grain_dataset_on_map_dataset",
+          lambda ds: dataset.MapDataset.to_iter_dataset(
+              ds, grain.ReadOptions(prefetch_buffer_size=4)
+          ),
+      ),
+      ("iter_dataset_batch", None),
+  )
+  def test_enables_pinned_batches_for_cuda(self, transform):
+    if transform is None:
+      batched = grain_torch.MapDataset.range(8).to_iter_dataset().batch(4)
+      ds = batched
+    else:
+      batched = self._batched()
+      ds = transform(batched)
+    with (
+        mock.patch.object(torch_lib.cuda, "is_available", return_value=True),
+        mock.patch.object(torch_lib.cuda, "current_device", return_value=3),
+    ):
+      grain_torch.device_put(ds, "cuda")
+
+    self.assertEqual(
+        self._pin_memory_device(batched), torch_lib.device("cuda", 3)
+    )
+
+  @parameterized.named_parameters(
+      ("cpu", "cpu", True),
+      ("meta", "meta", True),
+      ("cuda_unavailable", "cuda:0", False),
+  )
+  def test_does_not_enable_pinned_batches(self, device, cuda_available):
+    batched = self._batched()
+    with mock.patch.object(
+        torch_lib.cuda, "is_available", return_value=cuda_available
+    ):
+      grain_torch.device_put(batched.to_iter_dataset(), device)
+
+    self.assertIsNone(self._pin_memory_device(batched))
+
+  @parameterized.named_parameters(
+      ("map", lambda ds: ds.map(lambda x: x).to_iter_dataset()),
+      (
+          "mp_prefetch",
+          lambda ds: ds.to_iter_dataset().mp_prefetch(
+              grain_torch.MultiprocessingOptions(num_workers=2)
+          ),
+      ),
+      # The default `ReadOptions` buffer up to 500 elements.
+      ("to_iter_dataset_with_default_buffer", lambda ds: ds.to_iter_dataset()),
+      (
+          "buffers_larger_than_cpu_buffer",
+          lambda ds: prefetch.ThreadPrefetchIterDataset(
+              ds.to_iter_dataset(grain.ReadOptions(prefetch_buffer_size=3)),
+              prefetch_buffer_size=2,
+          ),
+      ),
+  )
+  def test_does_not_enable_pinned_batches_through(self, transform):
+    batched = self._batched()
+    with mock.patch.object(torch_lib.cuda, "is_available", return_value=True):
+      grain_torch.device_put(transform(batched), "cuda:0")
+
+    self.assertIsNone(self._pin_memory_device(batched))
+
+  def test_cpu_buffer_size_bounds_buffered_batches(self):
+    batched = self._batched()
+    ds = batched.to_iter_dataset(grain.ReadOptions(prefetch_buffer_size=8))
+    with mock.patch.object(torch_lib.cuda, "is_available", return_value=True):
+      grain_torch.device_put(ds, "cuda:0", cpu_buffer_size=7)
+      self.assertIsNone(self._pin_memory_device(batched))
+
+      grain_torch.device_put(ds, "cuda:0", cpu_buffer_size=8)
+
+    self.assertEqual(
+        self._pin_memory_device(batched), torch_lib.device("cuda", 0)
+    )
+
   def test_copy_stream_is_created_once_per_device(self):
     device_put_lib._copy_stream.cache_clear()
     self.addCleanup(device_put_lib._copy_stream.cache_clear)
@@ -412,6 +545,124 @@ class DevicePutGpuTest(absltest.TestCase):
     copy_stream = device_put_lib._copy_stream(device)
     self.assertIsInstance(copy_stream, torch_lib.cuda.Stream)
     self.assertNotEqual(copy_stream, torch_lib.cuda.current_stream(device))
+
+  def _record_pinned_inputs(self) -> list[bool]:
+    """Records whether the CPU tensors that `_ToDevice` gets are pinned."""
+    pinned = []
+    to_device = device_put_lib._ToDevice.__call__
+
+    def record(to_device_self, element):
+      pinned.extend(
+          x.is_pinned()
+          for x in torch_pytree.tree_leaves(element)
+          if isinstance(x, torch_lib.Tensor) and x.device.type == "cpu"
+      )
+      return to_device(to_device_self, element)
+
+    self.enter_context(
+        mock.patch.object(
+            device_put_lib._ToDevice,
+            "__call__",
+            autospec=True,
+            side_effect=record,
+        )
+    )
+    return pinned
+
+  def test_batches_are_collated_into_pinned_memory(self):
+    device = torch_lib.device("cuda", torch_lib.cuda.current_device())
+    ds = (
+        grain_torch.MapDataset.range(8)
+        .map(
+            lambda i: {
+                "tensor": torch_lib.full((2,), i),
+                "sample": _Sample(tensor=np.full((3,), i), label=float(i)),
+                "label": i,
+            }
+        )
+        .batch(4)
+        .to_iter_dataset(grain.ReadOptions(prefetch_buffer_size=2))
+    )
+    pinned = self._record_pinned_inputs()
+
+    batches = list(grain_torch.device_put(ds, "cuda"))
+
+    # 4 tensors per batch.
+    self.assertEqual(pinned, [True] * 8)
+    self.assertLen(batches, 2)
+    for i, batch in enumerate(batches):
+      labels = list(range(4 * i, 4 * i + 4))
+      self.assertEqual(batch["tensor"].device, device)
+      self.assertEqual(batch["tensor"].tolist(), [[j, j] for j in labels])
+      self.assertIsInstance(batch["sample"], _Sample)
+      self.assertEqual(batch["sample"].tensor.device, device)
+      self.assertEqual(
+          batch["sample"].tensor.tolist(), [[j] * 3 for j in labels]
+      )
+      self.assertEqual(
+          batch["sample"].label.tolist(), [float(j) for j in labels]
+      )
+      self.assertEqual(batch["label"].device, device)
+      self.assertEqual(batch["label"].tolist(), labels)
+    # `device_put` made the batches of `ds` pinned.
+    for batch in ds:
+      self.assertTrue(batch["tensor"].is_pinned())
+      self.assertTrue(batch["sample"].tensor.is_pinned())
+      self.assertTrue(batch["label"].is_pinned())
+
+  def test_batches_from_worker_processes_are_copied_to_pinned_memory(self):
+    device = torch_lib.device("cuda", torch_lib.cuda.current_device())
+    ds = (
+        grain_torch.MapDataset.range(8)
+        .map(_make_element)
+        .batch(4)
+        .to_iter_dataset()
+        .mp_prefetch(grain_torch.MultiprocessingOptions(num_workers=2))
+    )
+    pinned = self._record_pinned_inputs()
+
+    batches = list(grain_torch.device_put(ds, "cuda"))
+
+    # The batches come from the workers through shared memory, unpinned, and
+    # `_ToDevice` copies them to pinned memory.
+    self.assertEqual(pinned, [False] * 4)
+    self.assertEqual(
+        [b["label"].tolist() for b in batches], [[0, 1, 2, 3], [4, 5, 6, 7]]
+    )
+    self.assertEqual(batches[1]["tensor"].device, device)
+    self.assertEqual(
+        batches[1]["tensor"].tolist(), [[j, j] for j in range(4, 8)]
+    )
+
+  def test_copies_overlap_with_computation_on_current_stream(self):
+    num_elements = 8
+    size = 1 << 20
+    ds = (
+        grain_torch.MapDataset.range(num_elements)
+        .map(lambda i: torch_lib.full((size,), float(i)))
+        .to_iter_dataset()
+    )
+    it = iter(grain_torch.device_put(ds, "cuda", device_buffer_size=1))
+    # Creates the CUDA context, the copy stream and pinned memory.
+    elements = [next(it)]
+    # Keeps the current stream busy for seconds.
+    torch_lib.cuda._sleep(4_000_000_000)
+    computation_done = torch_lib.cuda.Event()
+    computation_done.record()
+
+    # The buffers hold at most 3 elements that were copied before the
+    # computation was queued, so the next ones are copied while it runs.
+    for _ in range(5):
+      elements.append(next(it))
+
+    # The copies on the copy stream do not wait for the current stream.
+    self.assertFalse(computation_done.query())
+    torch_lib.cuda.synchronize()
+    it.close()
+    self.assertEqual(
+        [float(e.sum()) for e in elements],
+        [float(size * i) for i in range(6)],
+    )
 
   def test_tensors_stay_valid_after_computation_on_current_stream(self):
     num_elements = 32

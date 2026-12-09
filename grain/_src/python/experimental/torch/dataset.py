@@ -485,6 +485,23 @@ class MapDataset(dataset.MapDataset[T], metaclass=_TorchMapDatasetMeta):
   def _getitems(self, indices: Sequence[int]) -> Sequence[T | None]:
     return self._inner._getitems(indices)  # pylint: disable=protected-access
 
+  def enable_pinned_memory_output(
+      self, device: Any, max_buffered_batches: int
+  ) -> None:
+    """Makes the batches of this dataset be collated into pinned memory.
+
+    Called by ``device_put`` for a CUDA device. It is not meant to be called
+    directly.
+
+    Args:
+      device: The CUDA ``torch.device`` that the batches are copied to.
+      max_buffered_batches: The maximum number of batches that the prefetch
+        buffers between the batches and this dataset can hold.
+    """
+    torch_batch.maybe_enable_pinned_memory_output(
+        self._inner, device, max_buffered_batches=max_buffered_batches
+    )
+
   def seed(self, seed: int) -> MapDataset[T]:
     return MapDataset(self._inner.seed(seed))
 
@@ -624,7 +641,8 @@ class MapDataset(dataset.MapDataset[T], metaclass=_TorchMapDatasetMeta):
         torch_batch.default_collate if batch_fn is None else batch_fn
     )
     return MapDataset(
-        self._inner.batch(
+        torch_batch.BatchMapDataset(
+            self._inner,
             batch_size,
             drop_remainder=drop_remainder,
             batch_fn=effective_batch_fn,
@@ -846,6 +864,23 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
     if isinstance(self._inner, base.SupportsSharedMemoryOutput):
       self._inner.enable_shared_memory_output()
 
+  def enable_pinned_memory_output(
+      self, device: Any, max_buffered_batches: int
+  ) -> None:
+    """Makes the batches of this dataset be collated into pinned memory.
+
+    Called by ``device_put`` for a CUDA device. It is not meant to be called
+    directly.
+
+    Args:
+      device: The CUDA ``torch.device`` that the batches are copied to.
+      max_buffered_batches: The maximum number of batches that the prefetch
+        buffers between the batches and this dataset can hold.
+    """
+    torch_batch.maybe_enable_pinned_memory_output(
+        self._inner, device, max_buffered_batches=max_buffered_batches
+    )
+
   def seed(self, seed: int) -> IterDataset[T]:
     return IterDataset(self._inner.seed(seed))
 
@@ -964,7 +999,8 @@ class IterDataset(dataset.IterDataset[T], metaclass=_TorchIterDatasetMeta):
         torch_batch.default_collate if batch_fn is None else batch_fn
     )
     return IterDataset(
-        self._inner.batch(
+        torch_batch.BatchIterDataset(
+            self._inner,
             batch_size,
             drop_remainder=drop_remainder,
             batch_fn=effective_batch_fn,

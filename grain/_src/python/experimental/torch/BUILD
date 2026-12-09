@@ -20,6 +20,7 @@ py_library(
     srcs_version = "PY3",
     deps = [
         ":pytree",
+        "//grain/_src/python/dataset",
         "//grain/_src/python/dataset:base",
     ],
 )
@@ -110,6 +111,7 @@ py_library(
     srcs = ["device_put.py"],
     srcs_version = "PY3",
     deps = [
+        ":batch",
         ":dataset",
         "//grain/_src/python/dataset",
     ],

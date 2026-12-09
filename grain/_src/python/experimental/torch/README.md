@@ -85,7 +85,7 @@ The public module re-exports the public names of these modules:
     supply the PyTorch defaults.
 *   `device_put.py`: `device_put`, the PyTorch counterpart of
     `grain.experimental.device_put`, which prefetches elements to a PyTorch
-    device.
+    device. For a CUDA device, it makes `batch` collate into pinned memory.
 *   `random_map.py`: `TorchRandomMapWithKey`, a `RandomMapWithKey` that
     derives a PyTorch PRNG key for each element.
 *   `options.py`: `MultiprocessingOptions`, which is
@@ -102,7 +102,8 @@ These modules have no public names:
 
 *   `batch.py`: the default `batch_fn`, which is
     `torch.utils.data.default_collate` with element spec inference and support
-    for the types registered with `torch.utils._pytree`.
+    for the types registered with `torch.utils._pytree`, and the batch datasets
+    of `batch`, which can collate into pinned memory.
 *   `packing_utils.py`: the dataset that `IterDataset` builds on Grain's packing
     datasets to return their rows as tensors.
 *   `prefetch.py`: the implementation of `mp_prefetch`.
@@ -163,6 +164,28 @@ These modules have no public names:
     which may have exited by then. The tensors that are not moved to shared
     memory, e.g. in a class that is not registered with `torch.utils._pytree`,
     are copied.
+*   **Pinned batches.** A copy to a CUDA device runs asynchronously only from
+    pinned memory, so `device_put` copies a CPU tensor to pinned memory before
+    copying it to the device. To save that copy, `device_put` makes a `batch`
+    with the default `batch_fn` collate straight into pinned memory, as
+    PyTorch's `default_collate` collates into shared memory in the workers of a
+    `DataLoader`: the tensors are stacked into an output tensor that is
+    allocated in pinned memory. It looks for the `batch` the way Grain's
+    `mp_prefetch` looks for a dataset to write its output to shared memory
+    (`SupportsPinnedMemoryOutput` is the counterpart of
+    `SupportsSharedMemoryOutput`), through the datasets that output the
+    elements of their parent unchanged in the same process, such as
+    `to_iter_dataset` and `shuffle`. It stops at any other dataset, such as
+    `map` or `mp_prefetch`: pinned memory is pinned only in the process that
+    allocates it, so the batches of `mp_prefetch` workers arrive in the main
+    process through shared memory, unpinned, and are copied to pinned memory
+    there as before. Without CUDA, nothing is pinned. Since pinned memory
+    cannot be swapped out, it also stops when the prefetch buffers before the
+    `batch` can hold more than `cpu_buffer_size` batches, such as the buffer
+    of up to 500 elements of `to_iter_dataset` with its default `ReadOptions`,
+    so that `device_put` pins about as many batches as PyTorch's `DataLoader`
+    (`prefetch_factor * num_workers`) rather than all the batches of these
+    buffers.
 *   **Checkpoints.** When it saves, `torch.distributed.checkpoint` keeps a
     single copy of each non-tensor value of a state dictionary across ranks.
     `IteratorCheckpointWrapper` therefore stores the state of each rank under a

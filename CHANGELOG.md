@@ -57,6 +57,13 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
       `ConcatThenSplitIterDataset` that are applied with `pipe` return their
       packed rows as `torch.Tensor`s, which share the memory of the NumPy
       arrays that they pack into, instead of NumPy arrays.
+    - For a CUDA device, `device_put` makes the `batch` that it prefetches
+      from collate straight into pinned memory, so that the batches are not
+      copied to pinned memory before the copy to the GPU. Batches collated in
+      `mp_prefetch` worker processes are not pinned. Since pinned memory
+      cannot be swapped out, batches are not pinned either if the prefetch
+      buffers before `device_put` can hold more than `cpu_buffer_size` of
+      them, e.g. after `to_iter_dataset` with its default `ReadOptions`.
 
 * Breaking changes:
 
