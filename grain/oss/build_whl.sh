@@ -89,6 +89,15 @@ main() {
       sed -i 's/^name = "grain"$/name = "grain-nightly"/' pyproject.toml
     fi
   fi
+  if [ -n "${GRAIN_RELEASE_VERSION}" ]; then
+    printf '=== Overriding package version with %s\n' "${GRAIN_RELEASE_VERSION}"
+    if [ "$(uname)" = "Darwin" ] ; then
+      sed -i '' "s/^version = \".*\"$/version = \"${GRAIN_RELEASE_VERSION}\"/" pyproject.toml
+    else
+      sed -i "s/^version = \".*\"$/version = \"${GRAIN_RELEASE_VERSION}\"/" pyproject.toml
+    fi
+    grep -q "^version = \"${GRAIN_RELEASE_VERSION}\"$" pyproject.toml
+  fi
   cp pyproject.toml "${TMPDIR}"
   cp LICENSE "${TMPDIR}"
   # rsync on Windows runner can't correctly figure out absolute paths

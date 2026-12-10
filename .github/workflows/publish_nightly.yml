@@ -12,6 +12,11 @@ on:
         required: false
         default: true
         type: boolean
+      release_version:
+        description: 'Base version (e.g. 0.2.21). Overrides pyproject.toml; ".devYYYYMMDD" is still appended. Leave empty to use pyproject.toml.'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   call-workflow:
@@ -22,5 +27,6 @@ jobs:
     with:
       pypi_project_url: https://pypi.org/project/grain-nightly
       run_tests_with_bazel: ${{ github.event_name == 'schedule' || inputs.run_tests_with_bazel }}
+      release_version: ${{ inputs.release_version || '' }}
       is_nightly: true
       is_ci_tests: false

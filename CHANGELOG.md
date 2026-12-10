@@ -64,6 +64,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
       cannot be swapped out, batches are not pinned either if the prefetch
       buffers before `device_put` can hold more than `cpu_buffer_size` of
       them, e.g. after `to_iter_dataset` with its default `ReadOptions`.
+  * The "Build and Publish Release" and "Build and Publish Nightly" GitHub
+    workflows accept an optional `release_version` input that overrides the
+    package version in `pyproject.toml` when they are run manually. Nightly
+    builds still append `.devYYYYMMDD` to it.
 
 * Breaking changes:
 
