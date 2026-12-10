@@ -132,7 +132,7 @@ class _Dataset:
     if not aggregated_seed:
       return None
     seed_sequence = np.random.SeedSequence(aggregated_seed)
-    return seed_sequence.generate_state(1, dtype=np.uint32)[0]
+    return seed_sequence.generate_state(1, dtype=np.uint32)[0]  # pyrefly: ignore[bad-return]
 
   def _validate_parents(self, request: ValidationRequest) -> None:
     """Validates `request` on this dataset and, recursively, on its parents.
