@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grain"
-version = "0.2.20"
+# Temporary for nightlies; bump to 0.2.21 after the 0.2.20 release.
+version = "0.2.20.1"
 description = "Grain: A library for loading and transforming data for ML training."
 keywords = []
 authors = [
