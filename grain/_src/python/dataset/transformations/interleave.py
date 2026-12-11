@@ -98,12 +98,10 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
   def __next__(self) -> T:
     self._assert_not_closed()
     if not self._started:
-      # `get_state()` and `set_state()` before the first `__next__` create the
-      # iterators in use without starting them (e.g. a thread prefetch on top
-      # reads the state before it starts). Start them all now. Otherwise each
-      # would only start when first read from, i.e. one after another: with
-      # `mp_prefetch` (one iterator per worker process) every worker would
-      # only start after the previous one delivered its first element.
+      # Sub-iterators in `_iterators_in_use` may be unstarted (created by
+      # `get_state()`/`set_state()`, or stopped by `set_state()`). Start them
+      # all in parallel now; otherwise each would start lazily on its first
+      # read, causing `mp_prefetch` workers to spawn serially.
       self.start_prefetch()
     self._started = True
     timer = stats.Timer()
@@ -304,6 +302,7 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
     self._next_index_in_datasets = state["next_index_in_datasets"]
     self._iterators_in_use_indices = state["iterators_in_use_indices"]
     self._future_states = cast(dict[int, Any], state.get("future_states", {}))
+    self._started = False
 
   def set_shard_states(self, shard_states: Sequence[Any]) -> None:
     active_states = []
@@ -579,6 +578,36 @@ class InterleaveIterDataset(dataset.IterDataset[T]):
     self._num_make_iter_threads = num_make_iter_threads
     self._make_iter_buffer_size = make_iter_buffer_size
     self._iter_buffer_size = iter_buffer_size
+
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    """Validates `request` on the interleaved datasets, where it can.
+
+    The interleaved datasets are not in `_parents`, so this override forwards
+    `request` to them. It does not read `datasets` to do so:
+
+    * The datasets of a list or tuple validate `request`.
+    * A `MapDataset` of datasets validates `request` itself. Its elements do
+      not validate it: they are created when they are read.
+    * The datasets of any other sequence do not validate `request`, because
+      the sequence may create them when they are read.
+
+    An `elastic_iterator` request is not forwarded.
+
+    Args:
+      request: The request to validate.
+    """
+    if request.operation == "elastic_iterator":
+      # `ElasticIterator` restricts the datasets between itself and this
+      # dataset, not the interleaved datasets.
+      return
+    if isinstance(self._datasets, (list, tuple)):
+      datasets = self._datasets
+    elif isinstance(self._datasets, (dataset.MapDataset, dataset.IterDataset)):
+      datasets = (self._datasets,)
+    else:
+      datasets = ()
+    for interleaved_ds in datasets:
+      interleaved_ds._validate_parents(request)  # pylint: disable=protected-access
 
   def __iter__(self) -> dataset.DatasetIterator[T]:
     return InterleaveDatasetIterator(

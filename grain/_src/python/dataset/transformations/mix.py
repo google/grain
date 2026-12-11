@@ -30,6 +30,8 @@ from grain._src.python.dataset import stats
 Element = Any
 T = TypeVar("T")  # pylint: disable=invalid-name
 
+_PARENT_STATES_KEY = "parent_states"
+
 
 class SelectionWithProportionsMap(base.DatasetSelectionMap):
   """A map mixing datasets according to their proportions."""
@@ -285,7 +287,7 @@ class _MixedDatasetIterator(dataset.DatasetIterator[T]):
           self._parents_structure, flat_leaves_i
       )
       shard_state = {
-          "parent_states": parent_states,
+          _PARENT_STATES_KEY: parent_states,
           "index": self._index,
           "stop": self._stop,
       }
@@ -293,27 +295,60 @@ class _MixedDatasetIterator(dataset.DatasetIterator[T]):
     return shard_states
 
   def set_shard_states(self, shard_states: Sequence[Any]) -> None:
-    """Sets the shard states for the given dataset iterator."""
+    """Sets the shard states for the given dataset iterator.
+
+    Named (mapping) parents are matched by key, as in `set_state`: a parent
+    whose key is not in the saved states starts from its beginning, and saved
+    states for keys that are no longer in the mixture are ignored. This allows
+    adding or removing datasets when restoring with a different shard count.
+
+    Args:
+      shard_states: The states of the shards, as returned by `get_shard_states`.
+
+    Raises:
+      ValueError: If the parents are named and `shard_states` are the states of
+        a mixture of unnamed datasets.
+    """
     if not shard_states:
       return
 
-    flat_parents = tree_lib.flatten(self._parents_structure)
-    index_structure = tree_lib.unflatten_as(
-        self._parents_structure, list(range(len(flat_parents)))
-    )
-    parent_states_lists = [[] for _ in flat_parents]
+    if isinstance(self._parents_structure, Mapping):
+      # Every shard state holds the same datasets, so the first one tells which
+      # datasets were saved. The states of each dataset are taken from all of
+      # the shard states below.
+      saved_parent_states = shard_states[0][_PARENT_STATES_KEY]
+      if not isinstance(saved_parent_states, Mapping):
+        raise ValueError(
+            "Cannot restore a mixture of named datasets from the state of a"
+            " mixture of unnamed datasets."
+        )
+      for key, parent in self._parents_structure.items():
+        if key in saved_parent_states:
+          dataset.set_shard_states(
+              parent, [state[_PARENT_STATES_KEY][key] for state in shard_states]
+          )
+    else:
+      flat_parents = tree_lib.flatten(self._parents_structure)
+      index_structure = tree_lib.unflatten_as(
+          self._parents_structure, list(range(len(flat_parents)))
+      )
+      parent_states_lists = [[] for _ in flat_parents]
 
-    for state_struct in shard_states:
-      parent_states = state_struct["parent_states"]
+      for state_struct in shard_states:
+        parent_states = state_struct[_PARENT_STATES_KEY]
 
-      def merge(idx, state):
-        parent_states_lists[idx].append(state)
+        def merge(idx, state):
+          parent_states_lists[idx].append(state)
 
-      tree_lib.map_structure(merge, index_structure, parent_states)
+        tree_lib.map_structure(merge, index_structure, parent_states)
 
-    for parent, states in zip(flat_parents, parent_states_lists):
-      dataset.set_shard_states(parent, states)
+      for parent, states in zip(flat_parents, parent_states_lists):
+        dataset.set_shard_states(parent, states)
 
+    # The saved index is kept even if the parents or their proportions changed,
+    # so that a checkpoint resumes at the same position of the selection
+    # sequence whether or not the shard count changed (`set_state` does the
+    # same). Any position of the sequence follows the current proportions.
     self._index = shard_states[0]["index"]
     self._stop = shard_states[0]["stop"]
 

@@ -473,7 +473,7 @@ class MixedMapDatasetTest(parameterized.TestCase):
       self.assertEqual(mixed_lzds[index], 5)
 
 
-class MixedIterDatasetTest(absltest.TestCase):
+class MixedIterDatasetTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -771,6 +771,62 @@ class MixedIterDatasetTest(absltest.TestCase):
     it2.set_shard_states(shard_states)  # pyrefly: ignore[missing-attribute]
     self.assertEqual(next(it2), 4)
     self.assertEqual(next(it2), 14)
+
+  def _interleaved_shards(self, start):
+    # 25 shards of 4 elements: shard `i` holds `start + i + 25 * k`.
+    shards = [
+        dataset.MapDataset.range(start + i, start + 100, 25).to_iter_dataset()
+        for i in range(25)
+    ]
+    return interleave.InterleaveIterDataset(shards, cycle_length=2)
+
+  def _named_mixture(self, weights):
+    # Dataset `a` is [0, 100), `b` is [100, 200) and `c` is [200, 300).
+    parents = {
+        key: self._interleaved_shards(100 * "abc".index(key)) for key in weights
+    }
+    return mix.MixedIterDataset(parents, proportions=weights)
+
+  @parameterized.named_parameters(
+      ("same_keys_reweighted", {"a": 3, "b": 1}),
+      ("key_added", {"a": 1, "b": 1, "c": 1}),
+      ("key_removed", {"a": 1}),
+      ("key_added_and_removed", {"b": 1, "c": 1}),
+  )
+  def test_set_shard_states_with_changed_named_parents(self, new_weights):
+    ds = self._named_mixture({"a": 1, "b": 1})
+    ds.set_slice(slice(1, None, 5))
+    it = ds.__iter__()
+    values_before_checkpoint = [next(it) for _ in range(7)]
+    state = it.get_state()
+    shard_states = it.get_shard_states()  # pyrefly: ignore[missing-attribute]
+
+    new_ds = self._named_mixture(new_weights)
+    new_ds.set_slice(slice(1, None, 5))
+    it_from_state = new_ds.__iter__()
+    it_from_state.set_state(state)
+    it_from_shard_states = new_ds.__iter__()
+    it_from_shard_states.set_shard_states(shard_states)  # pyrefly: ignore[missing-attribute]
+
+    self.assertEqual(it_from_shard_states.get_state()["index"], 7)
+    values = list(it_from_shard_states)
+    # Both restore paths pick the datasets in the same order. Which element of
+    # a dataset comes next can differ, because interleave rebuilds its cycle
+    # from shard states.
+    self.assertEqual(
+        [v // 100 for v in values], [v // 100 for v in it_from_state]
+    )
+    # A dataset that stays in the mixture is not read from its start again.
+    self.assertNoCommonElements(values_before_checkpoint, values)
+
+  def test_set_shard_states_from_unnamed_parents_fails(self):
+    unnamed_ds = mix.MixedIterDataset(
+        [self._interleaved_shards(0), self._interleaved_shards(100)]
+    )
+    shard_states = unnamed_ds.__iter__().get_shard_states()  # pyrefly: ignore[missing-attribute]
+    it = self._named_mixture({"a": 1, "b": 1}).__iter__()
+    with self.assertRaisesRegex(ValueError, "mixture of unnamed datasets"):
+      it.set_shard_states(shard_states)  # pyrefly: ignore[missing-attribute]
 
 
 class ConcatenateLazyMapTest(absltest.TestCase):

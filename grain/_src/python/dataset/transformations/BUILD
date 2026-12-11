@@ -73,6 +73,7 @@ py_test(
         "//grain/_src/python/dataset:base",
         "@abseil-py//absl/logging",
         "@abseil-py//absl/testing:absltest",
+        "@abseil-py//absl/testing:flagsaver",
         "@abseil-py//absl/testing:parameterized",
         "@pypi//numpy:pkg",
     ],

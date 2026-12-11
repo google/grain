@@ -12,6 +12,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     along with the `grain.transforms.RandomMapWithKey` protocol and
     `grain.transforms.JaxRandomMapWithKey` (the default for plain callables).\
     NOTE: These APIs are experimental and the API and implementation may change.
+  * `FirstFitPackIterDataset` and `BestFitPackIterDataset` accept
+    array-likes, such as `torch.Tensor`s, and pack them into NumPy
+    buffers, instead of failing with a bare `AssertionError`.
   * Added the experimental `grain.experimental.torch` module for PyTorch
     pipelines:
     - `TorchRandomMapWithKey`, a `RandomMapWithKey` that passes a
@@ -27,22 +30,64 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
       to them.
     - `MapDataset`, `IterDataset` and `DatasetIterator`, which provide the
       Dataset API with PyTorch defaults: `random_map_with_key` passes PyTorch
-      keys, `random_map` is not supported because it passes a NumPy generator,
+      keys, `random_map` passes a NumPy generator as in plain Grain,
       `batch` uses `torch.utils.data.default_collate`, `mp_prefetch`
       applies the behavior above, and iterators implement `state_dict` and
       `load_state_dict` for `torch.distributed.checkpoint`.
+    - `batch`, `random_map_with_key` and `mp_prefetch` raise an error on a
+      `grain.MapDataset` or `grain.IterDataset` that is built on a
+      `grain.experimental.torch` dataset, for example by
+      `InterleaveIterDataset`, rather than silently use the defaults of plain
+      Grain. Use `pipe` or `from_dataset` to keep the PyTorch defaults.
+    - `batch` also collates the types registered with
+      `torch.utils._pytree`, such as dataclasses registered with
+      `register_dataclass`, into a batch of the same type.
+    - `mp_prefetch` passes the instances of classes defined in `__main__`
+      with `cloudpickle`, and raises a `pickle.PicklingError` for an
+      element that cannot be pickled, instead of silently dropping it.
+    - `mp_prefetch` and the element spec of `batch` traverse the types
+      registered with `torch.utils._pytree`, such as dataclasses registered
+      with `register_dataclass`, which Grain's own traversal treats as leaves:
+      `mp_prefetch` passes their tensors and arrays through shared memory
+      instead of copying them, also for classes defined in `__main__`.
+    - `device_put`, the PyTorch counterpart of
+      `grain.experimental.device_put`, which prefetches elements and copies
+      their tensors to a PyTorch device, on a side CUDA stream for GPUs.
+    - `FirstFitPackIterDataset`, `BestFitPackIterDataset` and
+      `ConcatThenSplitIterDataset` that are applied with `pipe` return their
+      packed rows as `torch.Tensor`s, which share the memory of the NumPy
+      arrays that they pack into, instead of NumPy arrays.
+    - For a CUDA device, `device_put` makes the `batch` that it prefetches
+      from collate straight into pinned memory, so that the batches are not
+      copied to pinned memory before the copy to the GPU. Batches collated in
+      `mp_prefetch` worker processes are not pinned. Since pinned memory
+      cannot be swapped out, batches are not pinned either if the prefetch
+      buffers before `device_put` can hold more than `cpu_buffer_size` of
+      them, e.g. after `to_iter_dataset` with its default `ReadOptions`.
+  * The "Build and Publish Release" and "Build and Publish Nightly" GitHub
+    workflows accept an optional `release_version` input that overrides the
+    package version in `pyproject.toml` when they are run manually. Nightly
+    builds still append `.devYYYYMMDD` to it.
 
 * Breaking changes:
 
 * Deprecations:
 
 * Bug fixes:
+  * Fixed `ElasticIterator.close()` not closing the underlying iterator because
+    it checked for `"_base_iterator"` instead of the cached property
+    `"base_iterator"`.
+  * Fixes exception and traceback reference cycles in
+    `ThreadPrefetchDatasetIterator`, `ProcessPrefetchDatasetIterator`, and
+    `reconstruct_traceback` so exhausted and errored iterators (and their
+    buffered batches) are freed immediately by reference counting rather than
+    waiting for cyclic GC.
   * Fixes `mp_prefetch` workers starting one after another instead of in
-    parallel when the iterator state is read or set before the first `next()`,
-    e.g. under a `ThreadPrefetchIterDataset` / `grain.experimental.device_put`
-    or when restoring a checkpoint. `InterleaveDatasetIterator` now starts all
-    the iterators created by `get_state()` / `set_state()` on its first
-    `next()`.
+    parallel when the iterator state is read or set before `next()` (e.g.
+    under a `ThreadPrefetchIterDataset` / `grain.experimental.device_put`,
+    when restoring a checkpoint, or after `start_prefetch()` / `next()`).
+    `InterleaveDatasetIterator` now starts all sub-iterators in parallel on
+    the next `next()` call after `get_state()` / `set_state()`.
   * Fixes closing a `ProcessPrefetchDatasetIterator` taking 25 seconds per
     worker when the worker had more buffered output than fits in a pipe. The
     worker could not exit and was killed after a timeout.
@@ -54,6 +99,31 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     or raising `ValueError` after JSON deserialization (e.g. via Orbax
     `CheckpointHandler`), where `_EMPTY_SLICE` (`(-1, -1)`) was decoded as a
     list (`[-1, -1]`).
+  * Datasets now reject the operations that cannot be built on them
+    (`MapDataset.batch`, `ElasticIterator`) when those operations are
+    constructed, so the operations no longer need to know every unsupported
+    dataset class, including ones outside core Grain.
+  * Fixed the execution statistics (`STAGE_TIMING`, `grain_py_debug_mode`)
+    raising `TypeError` for elements with arrays that cannot be converted to
+    NumPy arrays, such as PyTorch tensors on a GPU. Their shape is read from
+    their `shape` attribute instead.
+  * Fixed the bytes-read metric of data sources counting JAX arrays, PyTorch
+    tensors and other non-NumPy arrays as 0 bytes. Leaves with an integer
+    `nbytes` attribute are now counted by their `nbytes`.
+  * A program that exits while an iterator of an `mp_prefetch` pipeline, or one
+    of its elements, is still alive, for example after leaving the loop early
+    without closing the iterator, no longer prints tracebacks from
+    `SharedMemoryArray.__del__` and `DatasetIterator.__del__`, and no longer
+    leaves the shared memory of the elements for the resource tracker to clean
+    up.
+  * A program that deletes elements of an `mp_prefetch` pipeline right before
+    it exits no longer leaves their shared memory for the resource tracker to
+    clean up. The deletions that were still queued at the exit were dropped.
+  * Fixed restoring a `grain.experimental.ElasticIterator` over a mixture of
+    named datasets (`IterDataset.mix` with a dict) with a different shard count
+    after a dataset was added to or removed from the mixture. Datasets are now
+    matched by name, as when the shard count is unchanged: an added dataset
+    starts from its beginning and the state of a removed one is ignored.
   * Fixed `RebatchIterDataset` returning an extra empty batch instead of
     stopping when an iterator state taken after the last element is restored
     and the last parent batch ended exactly at the end of a rebatched batch.

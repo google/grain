@@ -17,6 +17,11 @@ on:
       is_ci_tests:
         required: true
         type: boolean
+      release_version:
+        description: 'Optional version overriding the one in pyproject.toml.'
+        required: false
+        default: ''
+        type: string
 
 defaults:
   run:
@@ -69,6 +74,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Validate release version
+        if: ${{ inputs.release_version != '' }}
+        env:
+          GRAIN_RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          # Only allow plain PEP 440 public versions without leading zeros,
+          # e.g. 0.2.21, 0.3.0rc1.
+          # Match the whole string (not line by line) to reject multi-line input.
+          version_re='^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*((a|b|rc)(0|[1-9][0-9]*))?(\.post(0|[1-9][0-9]*))?$'
+          if [[ ! "${GRAIN_RELEASE_VERSION}" =~ ${version_re} ]]; then
+            echo "::error::Invalid release_version '${GRAIN_RELEASE_VERSION}'."
+            exit 1
+          fi
       - name: Create directory and set TEMP_DIR
         if: runner.os == 'Linux' || runner.os == 'macOS'
         run: |
@@ -82,6 +100,8 @@ jobs:
           echo "TEMP_DIR=${PWD}" >> $GITHUB_ENV
           echo "WHL_DIR=." >> $GITHUB_ENV
       - name: Build package
+        env:
+          GRAIN_RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           set -xe
           export PYTHON_VERSION=${{ matrix.python-version }}
@@ -98,6 +118,7 @@ jobs:
         if: ${{ (inputs.is_ci_tests == 'false' || inputs.is_ci_tests == false) && (inputs.run_tests_with_bazel == 'true' || inputs.run_tests_with_bazel == true) }}
         env:
           IS_NIGHTLY: ${{ inputs.is_nightly }}
+          GRAIN_RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           set -xe
           SMOKE_DIR="${RUNNER_TEMP}/grain_wheel_smoke_test"
@@ -129,6 +150,11 @@ jobs:
               else "grain"
           )
           dist = importlib.metadata.distribution(expected_dist)
+          expected_version = os.environ.get("GRAIN_RELEASE_VERSION", "")
+          if expected_version:
+            assert dist.version.startswith(expected_version), (
+                f"Expected version {expected_version}, got {dist.version}"
+            )
           if expected_dist == "grain-nightly":
             assert ".dev" in dist.version, (
                 f"Expected .dev version for grain-nightly, got {dist.version}"

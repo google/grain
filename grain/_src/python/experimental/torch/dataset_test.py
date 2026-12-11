@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import time
 from typing import Any, NamedTuple
 from unittest import mock
@@ -20,22 +21,29 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import cloudpickle
 import grain
+from grain._src.core import monitoring as grain_monitoring
 from grain._src.core import transforms
+from grain._src.core import tree_lib
 import multiprocessing as mp
 from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
 from grain._src.python.dataset import stats as dataset_stats
+from grain._src.python.dataset.transformations import batch as batch_dataset
+from grain._src.python.dataset.transformations import process_prefetch
+from grain._src.python.dataset.transformations import random_map as random_map_dataset
 from grain._src.python.ipc import shared_memory_array
 import grain.experimental.torch as grain_torch
 import numpy as np
 
 torch_lib: Any = None
 torch_random: Any = None
+torch_pytree: Any = None
 dcp: Any = None
 try:
   import torch as torch_lib  # pylint: disable=g-import-not-at-top
   import torch.distributed.checkpoint as dcp  # pylint: disable=g-import-not-at-top
   from torch.func import _random as torch_random  # pylint: disable=g-import-not-at-top
+  import torch.utils._pytree as torch_pytree  # pylint: disable=g-import-not-at-top
 except ImportError:
   pass
 
@@ -55,6 +63,16 @@ class _AddRandomInt(transforms.RandomMap):
 class _Pair(NamedTuple):
   first: Any
   second: Any
+
+
+@dataclasses.dataclass
+class _Sample:
+  img: Any
+  label: Any
+
+
+if torch_lib is not None:
+  torch_pytree.register_dataclass(_Sample)
 
 
 class _ToStructure(transforms.Map):
@@ -116,23 +134,37 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
     self.assertIsInstance(torch_ds, grain_torch.MapDataset)
     self.assertEqual(list(torch_ds), list(plain_ds))
 
-  def test_random_map_raises_not_implemented_error(self):
-    map_ds = grain_torch.MapDataset.range(4)
-    iter_ds = grain_torch.MapDataset.range(4).to_iter_dataset()
+  def test_random_map_matches_plain_grain_exactly(self):
+    def add_random_int(x, rng):
+      return x + int(rng.integers(0, 100))
 
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      map_ds.random_map(lambda x, rng: x + int(rng.integers(0, 100)))
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      iter_ds.random_map(lambda x, rng: x + int(rng.integers(0, 100)))
+    plain_ds = grain.MapDataset.range(8).seed(42)
+    torch_ds = grain_torch.MapDataset.range(8).seed(42)
 
-  def test_apply_random_map_raises_not_implemented_error(self):
-    map_ds = grain_torch.MapDataset.range(4)
-    iter_ds = grain_torch.MapDataset.range(4).to_iter_dataset()
+    map_ds = torch_ds.random_map(add_random_int)
+    iter_ds = torch_ds.to_iter_dataset().random_map(add_random_int, seed=7)
 
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      map_ds.apply(_AddRandomInt())
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      iter_ds.apply(_AddRandomInt())
+    self.assertIsInstance(map_ds, grain_torch.MapDataset)
+    self.assertEqual(list(map_ds), list(plain_ds.random_map(add_random_int)))
+    self.assertIsInstance(iter_ds, grain_torch.IterDataset)
+    self.assertEqual(
+        list(iter_ds),
+        list(plain_ds.to_iter_dataset().random_map(add_random_int, seed=7)),
+    )
+
+  def test_apply_random_map_matches_plain_grain_exactly(self):
+    plain_ds = grain.MapDataset.range(8).seed(42)
+    torch_ds = grain_torch.MapDataset.range(8).seed(42)
+
+    map_ds = torch_ds.apply(_AddRandomInt())
+    iter_ds = torch_ds.to_iter_dataset().apply(_AddRandomInt())
+
+    self.assertIsInstance(map_ds, grain_torch.MapDataset)
+    self.assertEqual(list(map_ds), list(plain_ds.apply(_AddRandomInt())))
+    self.assertIsInstance(iter_ds, grain_torch.IterDataset)
+    self.assertEqual(
+        list(iter_ds), list(plain_ds.to_iter_dataset().apply(_AddRandomInt()))
+    )
 
   def test_pipe_function_gets_pytorch_defaults(self):
     map_ds = grain_torch.MapDataset.range(4).pipe(lambda ds: ds.batch(2))
@@ -146,12 +178,6 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
     self.assertIsInstance(map_ds[0], torch_lib.Tensor)
     self.assertIsInstance(iter_ds, grain_torch.IterDataset)
     self.assertIsInstance(next(iter(iter_ds)), torch_lib.Tensor)
-
-  def test_pipe_function_cannot_use_random_map(self):
-    torch_ds = grain_torch.MapDataset.range(4)
-
-    with self.assertRaisesRegex(NotImplementedError, "random_map_with_key"):
-      torch_ds.pipe(lambda ds: ds.random_map(lambda x, rng: x, seed=1))
 
   def test_pipe_dataset_class_matches_plain_grain_exactly(self):
     # The last `shuffle` derives its seed from `seed(42)` through the dataset
@@ -391,6 +417,24 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
         _containers_and_shapes(spec), _containers_and_shapes(ds[0])
     )
 
+  def test_batch_collates_types_registered_with_torch_pytree(self):
+    ds = (
+        grain_torch.MapDataset.range(6)
+        .map(lambda i: {"sample": _Sample(torch_lib.full((3,), i), i)})
+        .batch(2)
+    )
+
+    batch = ds[1]
+    assert batch is not None
+
+    self.assertIsInstance(batch["sample"], _Sample)
+    self.assertTrue(
+        torch_lib.equal(
+            batch["sample"].img, torch_lib.tensor([[2, 2, 2], [3, 3, 3]])
+        )
+    )
+    self.assertEqual(batch["sample"].label.tolist(), [2, 3])
+
   def test_end_to_end_pipeline_with_mp_prefetch_and_dcp_checkpoint(self):
     source = [
         (torch_lib.zeros((8,), dtype=torch_lib.bfloat16), i) for i in range(16)
@@ -605,6 +649,238 @@ class TorchDatasetEndToEndTest(parameterized.TestCase):
       self.assertLen(ds, 2)
       with self.assertRaises(ImportError):
         _ = ds[0]
+
+
+@absltest.skipIf(torch_lib is None, "PyTorch is not available.")
+class TensorByteSizeTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("float32", "float32", 4),
+      ("bfloat16", "bfloat16", 2),
+      ("uint8", "uint8", 1),
+  )
+  def test_estimate_byte_size_counts_tensor(self, dtype_name, itemsize):
+    tensor = torch_lib.zeros((2, 3), dtype=getattr(torch_lib, dtype_name))
+    self.assertEqual(tree_lib.estimate_byte_size(tensor), 2 * 3 * itemsize)
+
+  def test_estimate_byte_size_counts_tensors_in_tree(self):
+    structure = {
+        "image": torch_lib.zeros((3, 4, 4), dtype=torch_lib.uint8),
+        "label": torch_lib.tensor(1, dtype=torch_lib.int64),
+        "text": b"abc",
+        "mask": np.ones(5, dtype=np.bool_),
+        "id": 7,
+    }
+    self.assertEqual(
+        tree_lib.estimate_byte_size(structure), 3 * 4 * 4 + 8 + 3 + 5
+    )
+
+  def test_estimate_byte_size_counts_meta_tensor_by_shape_and_dtype(self):
+    tensor = torch_lib.empty((4, 4), dtype=torch_lib.float16, device="meta")
+    self.assertEqual(tree_lib.estimate_byte_size(tensor), 4 * 4 * 2)
+
+  def test_estimate_byte_size_does_not_raise_for_sparse_tensor(self):
+    tensor = torch_lib.zeros((4, 4)).to_sparse()
+    self.assertGreaterEqual(tree_lib.estimate_byte_size([tensor, b"ab"]), 2)
+
+  def test_source_records_bytes_read_of_tensors(self):
+    ds = grain_torch.MapDataset.source(
+        [torch_lib.zeros(8, dtype=torch_lib.float32)] * 4
+    )
+    with mock.patch.object(
+        grain_monitoring, "record_bytes_read_and_latency", autospec=True
+    ) as record:
+      _ = ds[0]
+    record.assert_called_once()
+    self.assertEqual(record.call_args.kwargs["num_bytes"], 8 * 4)
+
+
+def _torch_iter_dataset(start: int = 0) -> Any:
+  return grain_torch.MapDataset.range(start, start + 4).to_iter_dataset()
+
+
+def _interleave(ds: Any) -> Any:
+  return grain.experimental.InterleaveIterDataset(
+      [ds, _torch_iter_dataset(10)], cycle_length=2
+  )
+
+
+def _interleave_map_dataset_of_datasets(ds: Any) -> Any:
+  del ds  # The interleaved datasets are made by the `map` below.
+  datasets: Any = grain_torch.MapDataset.source([0, 10]).map(
+      _torch_iter_dataset
+  )
+  return grain.experimental.InterleaveIterDataset(datasets, cycle_length=2)
+
+
+def _thread_prefetch(ds: Any) -> Any:
+  return grain.experimental.ThreadPrefetchIterDataset(
+      ds, prefetch_buffer_size=2
+  )
+
+
+def _worker_num_threads(_: Any) -> int:
+  return torch_lib.get_num_threads()
+
+
+@absltest.skipIf(
+    torch_lib is None or torch_random is None,
+    "PyTorch with key-based RNG is not available.",
+)
+class PlainDatasetOnTorchDatasetTest(parameterized.TestCase):
+  """Tests of `grain.MapDataset` and `grain.IterDataset` built on torch ones."""
+
+  @parameterized.named_parameters(
+      ("interleave", _interleave),
+      ("interleave_map_dataset", _interleave_map_dataset_of_datasets),
+      ("thread_prefetch", _thread_prefetch),
+      (
+          "nested",
+          lambda ds: _thread_prefetch(_interleave(ds)).map(_AddOneMap()),
+      ),
+  )
+  def test_batch_raises(self, make_plain_dataset):
+    ds = make_plain_dataset(_torch_iter_dataset())
+    self.assertNotIsInstance(ds, grain_torch.IterDataset)
+
+    with self.assertRaisesRegex(TypeError, "`batch`.*from_dataset"):
+      ds.batch(2)
+
+  def test_batch_raises_for_map_dataset(self):
+    torch_ds = grain_torch.MapDataset.range(4)
+    ds = grain.MapDataset.mix([torch_ds, grain.MapDataset.range(4)])
+    self.assertNotIsInstance(ds, grain_torch.MapDataset)
+
+    with self.assertRaisesRegex(TypeError, "`batch`.*from_dataset"):
+      ds.batch(2)
+    with self.assertRaisesRegex(TypeError, "`batch`.*from_dataset"):
+      ds.to_iter_dataset().batch(2)
+
+  def test_apply_batch_raises(self):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    with self.assertRaisesRegex(TypeError, "`batch`.*from_dataset"):
+      ds.apply(transforms.Batch(batch_size=2))
+
+  def test_batch_with_batch_fn_does_not_raise(self):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    batches = list(ds.batch(2, batch_fn=np.stack))
+
+    self.assertTrue(all(isinstance(b, np.ndarray) for b in batches))
+    self.assertEqual([b.tolist() for b in batches], [[0, 1], [2, 3]])
+
+  def test_random_map_with_key_raises_for_callable(self):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    with self.assertRaisesRegex(
+        TypeError, "`random_map_with_key`.*from_dataset"
+    ):
+      ds.random_map_with_key(lambda x, key: x, seed=1)
+
+  def test_random_map_with_key_does_not_raise_for_transformation(self):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    ds = ds.random_map_with_key(
+        grain_torch.TorchRandomMapWithKey(
+            lambda x, key: x
+            + int(torch_random.randint(key, (), low=10, high=20))
+        ),
+        seed=1,
+    )
+
+    self.assertTrue(all(10 <= x < 23 for x in ds))
+
+  @parameterized.named_parameters(
+      (
+          "torch_options",
+          lambda: grain_torch.MultiprocessingOptions(num_workers=2),
+      ),
+      ("grain_options", lambda: grain.MultiprocessingOptions(num_workers=2)),
+      ("default_options", lambda: None),
+  )
+  def test_mp_prefetch_raises(self, make_options):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    with self.assertRaisesRegex(TypeError, "`mp_prefetch`.*from_dataset"):
+      ds.mp_prefetch(make_options())
+
+  def test_mp_prefetch_without_workers_does_not_raise(self):
+    # No worker process is started, so no PyTorch behavior is lost.
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    ds = ds.mp_prefetch(grain.MultiprocessingOptions(num_workers=0))
+
+    self.assertEqual(list(ds), [0, 1, 2, 3])
+
+  def test_dataset_classes_raise(self):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    with self.assertRaisesRegex(
+        TypeError, "`batch`.*`BatchIterDataset`.*from_dataset"
+    ):
+      batch_dataset.BatchIterDataset(ds, batch_size=2)
+    with self.assertRaisesRegex(
+        TypeError, "`random_map_with_key`.*from_dataset"
+    ):
+      random_map_dataset.RandomMapWithKeyIterDataset(
+          ds, lambda x, key: x, seed=1
+      )
+    with self.assertRaisesRegex(TypeError, "`mp_prefetch`.*from_dataset"):
+      process_prefetch.ProcessPrefetchIterDataset(ds, buffer_size=1)
+
+  def test_batch_dataset_class_with_batch_fn_does_not_raise(self):
+    ds = _thread_prefetch(_torch_iter_dataset())
+
+    ds = batch_dataset.BatchIterDataset(ds, batch_size=2, batch_fn=np.stack)
+
+    self.assertEqual([b.tolist() for b in ds], [[0, 1], [2, 3]])
+
+  def test_from_dataset_keeps_pytorch_defaults(self):
+    ds = _thread_prefetch(_interleave(_torch_iter_dataset()))
+    ds = grain_torch.IterDataset.from_dataset(ds)
+
+    batches = list(ds.batch(2))
+
+    self.assertTrue(all(isinstance(b, torch_lib.Tensor) for b in batches))
+    self.assertEqual(
+        [b.tolist() for b in batches], [[0, 10], [1, 11], [2, 12], [3, 13]]
+    )
+
+  @parameterized.named_parameters(
+      (
+          "from_dataset",
+          lambda ds, options: grain_torch.IterDataset.from_dataset(
+              ds
+          ).mp_prefetch(options),
+      ),
+      ("function", grain_torch.mp_prefetch),
+      (
+          "function_through_pipe",
+          lambda ds, options: ds.pipe(grain_torch.mp_prefetch, options),
+      ),
+  )
+  def test_torch_mp_prefetch_limits_threads_of_workers(self, mp_prefetch):
+    ds = _thread_prefetch(_torch_iter_dataset().map(_worker_num_threads))
+
+    ds = mp_prefetch(ds, grain_torch.MultiprocessingOptions(num_workers=2))
+
+    it = iter(ds)
+    num_threads = list(it)
+    it.close()
+    self.assertEqual(num_threads, [1, 1, 1, 1])
+
+  def test_pipe_returns_torch_dataset(self):
+    ds = _torch_iter_dataset().pipe(
+        grain.experimental.ThreadPrefetchIterDataset, prefetch_buffer_size=2
+    )
+
+    self.assertIsInstance(ds, grain_torch.IterDataset)
+    self.assertEqual([b.tolist() for b in ds.batch(2)], [[0, 1], [2, 3]])
+
+  def test_pipe_function_cannot_use_plain_defaults(self):
+    with self.assertRaisesRegex(TypeError, "`batch`.*from_dataset"):
+      _torch_iter_dataset().pipe(lambda ds: _thread_prefetch(ds).batch(2))
 
 
 if __name__ == "__main__":

@@ -150,13 +150,18 @@ class PackedBatch(abc.ABC, Generic[_T]):
     }
 
     # Define the main buffers we will pack the data into.
-    def make_packed_buffer(length: int, x: np.ndarray | int, padding: Any):
+    def make_packed_buffer(length: int, x: Any, padding: Any):
       is_scalar = np.ndim(x) == 0
       if is_scalar:
         shape = ()
         dtype = np.int64 if isinstance(x, int) else np.asarray(x).dtype
       else:
-        assert isinstance(x, np.ndarray), type(x)
+        # Array-likes, such as `torch.Tensor`s, are packed into NumPy buffers
+        # too. `np.asarray` does not copy NumPy arrays or CPU tensors, but it
+        # copies device arrays, such as JAX arrays on TPU or GPU, to the host,
+        # which is not negligible: it runs for each feature of the element that
+        # starts a packed batch.
+        x = np.asarray(x)
         shape = x.shape[1:]
         dtype = x.dtype
       buffer_fn = (

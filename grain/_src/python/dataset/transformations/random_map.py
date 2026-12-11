@@ -331,6 +331,23 @@ def _as_random_map_with_key(
   return transforms.JaxRandomMapWithKey(transform)
 
 
+def _validate_random_map_with_key(
+    ds: dataset.MapDataset | dataset.IterDataset,
+    parent: dataset.MapDataset | dataset.IterDataset,
+    transform: transforms.RandomMapWithKey | Callable[[Any, Any], Any],
+    seed: int | None,
+) -> None:
+  """Has the parents of `ds`, recursively, validate `random_map_with_key`."""
+  parent._validate_parents(  # pylint: disable=protected-access
+      dataset.ValidationRequest(
+          operation="random_map_with_key",
+          requester=ds,
+          # `transform` as it was passed: a callable is not wrapped yet.
+          arguments={"transform": transform, "seed": seed},
+      )
+  )
+
+
 class RandomMapWithKeyMapDataset(
     map_dataset._ElementSpecFromTransformMapDatasetMixin[T]  # pylint: disable=protected-access
 ):
@@ -344,6 +361,7 @@ class RandomMapWithKeyMapDataset(
   ):
     keyed_transform = _as_random_map_with_key(transform, "random_map_with_key")
     super().__init__(parent, _unwrap_spec_target(keyed_transform))
+    _validate_random_map_with_key(self, parent, transform, seed)
     self._keyed_transform = keyed_transform
     resolved_seed = self._default_seed if seed is None else seed
     self._seed = _validate_key_seed(resolved_seed, "random_map_with_key")
@@ -462,6 +480,7 @@ class RandomMapWithKeyIterDataset(
   ):
     keyed_transform = _as_random_map_with_key(transform, "random_map_with_key")
     super().__init__(parent, _unwrap_spec_target(keyed_transform))
+    _validate_random_map_with_key(self, parent, transform, seed)
     self._keyed_transform = keyed_transform
     resolved_seed = self._default_seed if seed is None else seed
     self._seed = _validate_key_seed(resolved_seed, "random_map_with_key")

@@ -77,8 +77,10 @@ py_test(
     deps = [
         ":base",
         ":dataset",
+        ":elastic_iterator",
         ":stats",
         "//grain/_src/core:pytest",
+        "//grain/_src/core:sharding",
         "//grain/_src/core:transforms",
         "//grain/_src/python:options",
         "//grain/_src/python/testing:experimental",
@@ -171,6 +173,7 @@ py_library(
 
 py_test(
     name = "elastic_iterator_test",
+    size = "large",
     srcs = ["elastic_iterator_test.py"],
     target_compatible_with = select({
         "@platforms//os:windows": ["@platforms//:incompatible"],
@@ -178,7 +181,6 @@ py_test(
     }),
     shard_count = 10,
     srcs_version = "PY3",
-    # TODO: Re-enable once the test is fixed.
     deps = [
         ":dataset",
         ":elastic_iterator",
