@@ -78,6 +78,21 @@ class MyAttrs:
   e: str
 
 
+class _ArrayLike:
+  """Array-like leaf of another framework, e.g. a tensor, with `nbytes`."""
+
+  def __init__(self, nbytes):
+    self.nbytes = nbytes
+
+
+class _RaisingNbytes:
+  """Leaf whose `nbytes` property raises."""
+
+  @property
+  def nbytes(self):
+    raise RuntimeError("nbytes is not supported")
+
+
 class TreeTest(parameterized.TestCase):
 
   def test_implements_tree_protocol(self):
@@ -187,6 +202,22 @@ class TreeTest(parameterized.TestCase):
         {"B": "list<ndarray>[unknown shape]", "C": "list<>[0]"},
     )
 
+  def test_spec_like_with_array_not_convertible_to_numpy(self):
+
+    class DeviceArray:
+
+      def __init__(self, shape=None):
+        if shape is not None:
+          self.shape = shape
+
+      def __array__(self, dtype=None, copy=None):
+        raise TypeError("Cannot convert a device array to NumPy.")
+
+    self.assertEqual(
+        tree_lib.spec_like({"A": DeviceArray((2, 3)), "B": DeviceArray()}),
+        {"A": "DeviceArray[2, 3]", "B": "DeviceArray[unknown shape]"},
+    )
+
   def test_spec_like_with_attrs(self):
     self.assertIn(
         tree_lib.spec_like(MyAttrs(d=1, e="v2")),
@@ -234,6 +265,80 @@ class TreeTest(parameterized.TestCase):
               "c": MyClass(b"asdsad"),
           },
           expected_output=2 + 2 * 4,
+      ),
+      dict(
+          testcase_name="numpy_scalar",
+          structure=np.float64(1.0),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="list_of_strings_and_ndarrays",
+          structure=[b"ab", "cde", np.zeros((2, 3), dtype=np.uint8)],
+          expected_output=2 + 3 + 2 * 3,
+      ),
+      dict(
+          testcase_name="array_like",
+          structure=_ArrayLike(24),
+          expected_output=24,
+      ),
+      dict(
+          testcase_name="array_like_with_numpy_integer_nbytes",
+          structure=_ArrayLike(np.int64(24)),
+          expected_output=24,
+      ),
+      dict(
+          testcase_name="memoryview",
+          structure=memoryview(b"abcd"),
+          expected_output=4,
+      ),
+      dict(
+          testcase_name="nested_array_likes",
+          structure={
+              "A": _ArrayLike(8),
+              "B": [_ArrayLike(16), np.zeros(3, dtype=np.int32)],
+              "C": "v2",
+          },
+          expected_output=8 + 16 + 3 * 4 + 2,
+      ),
+      dict(
+          testcase_name="raising_nbytes",
+          structure=_RaisingNbytes(),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="raising_nbytes_in_tree",
+          structure={"A": _RaisingNbytes(), "B": _ArrayLike(8)},
+          expected_output=8,
+      ),
+      dict(
+          testcase_name="str_nbytes",
+          structure=_ArrayLike("12"),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="float_nbytes",
+          structure=_ArrayLike(12.0),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="bool_nbytes",
+          structure=_ArrayLike(True),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="none_nbytes",
+          structure=_ArrayLike(None),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="method_nbytes",
+          structure=_ArrayLike(lambda: 12),
+          expected_output=0,
+      ),
+      dict(
+          testcase_name="negative_nbytes",
+          structure=_ArrayLike(-12),
+          expected_output=0,
       ),
   )
   def test_estimate_byte_size(self, structure, expected_output):

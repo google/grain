@@ -106,6 +106,15 @@ class PrefetchIterDataset(dataset.IterDataset[T]):
     self._read_options = read_options
     self._allow_nones = allow_nones
 
+  def _validate_parents(self, request: dataset.ValidationRequest) -> None:
+    # The parents validate first, so that their errors take precedence.
+    super()._validate_parents(request)
+    if request.operation == "elastic_iterator":
+      raise ValueError(
+          "ElasticIterator for IterDataset does not support prefetch"
+          " transformation yet."
+      )
+
   def set_slice(self, sl: slice, sequential_slice: bool = False) -> None:
     """Replaces `MapDataset` parents with their sliced versions."""
     assert isinstance(self._parent, dataset.MapDataset), self._parent
@@ -572,6 +581,10 @@ class ThreadPrefetchDatasetIterator(dataset.DatasetIterator[T]):
       raise ValueError("Attempting to use a closed iterator.")
     if self._state is None:
       self._state = self._maybe_nonnative_parent.get_state()
+    if self._target_prefetch_buffer_size == 0:
+      # Without a buffer, `__next__` reads the elements from the parent. A
+      # prefetch thread would read from the parent at the same time.
+      return
     if self._prefetch_thread is not None:
       return
 
@@ -617,7 +630,11 @@ class ThreadPrefetchDatasetIterator(dataset.DatasetIterator[T]):
 
     if err is not None:
       self._stop_prefetch()
-      raise err
+      try:
+        raise err
+      finally:
+        # Break the `err -> __traceback__ -> __next__ frame -> err` cycle.
+        err = None
     self._state = state
     if self._next_index is not None:
       self._next_index += 1
@@ -641,7 +658,8 @@ class ThreadPrefetchDatasetIterator(dataset.DatasetIterator[T]):
 
   def _stop_prefetch(self, clear_buffer: bool = True):
     """Stops the prefetching thread if it's currently running."""
-    if self._prefetch_thread is None:
+    has_active_prefetch = self._prefetch_thread is not None
+    if not has_active_prefetch:
       return
 
     self._prefetch_should_stop.set()

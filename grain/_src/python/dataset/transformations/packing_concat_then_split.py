@@ -524,14 +524,26 @@ class _ConcatThenSplitDatasetIterator(dataset.DatasetIterator):
     return dataclasses.asdict(self._state)
 
   def set_state(self, state: dict[str, Any]):
-    state = _CtsState(**state)  # pyrefly: ignore[bad-assignment]
+    # JSON checkpoint serialization converts `(start, stop)` slice tuples to
+    # lists, which breaks equality checks against `_EMPTY_SLICE = (-1, -1)`.
+    remainder_slices = {
+        feature: (int(start), int(stop))
+        for feature, (start, stop) in state["remainder_slices"].items()
+    }
+    cts_state = _CtsState(
+        parent_state=state["parent_state"],
+        remainder_slices=remainder_slices,
+        elements_from_buffer_after_checkpoint=state[
+            "elements_from_buffer_after_checkpoint"
+        ],
+    )
     # Clear internal state.
     self._packed_elements = collections.deque()
     self._remainder_element = None
     self._stop_iteration = False
 
-    self._parent.set_state(state.parent_state)  # pyrefly: ignore[missing-attribute]
-    has_remainder = state.has_remainder  # pyrefly: ignore[missing-attribute]
+    self._parent.set_state(cts_state.parent_state)
+    has_remainder = cts_state.has_remainder
     if not has_remainder:
       self._remainder_element = None
     else:
@@ -540,18 +552,18 @@ class _ConcatThenSplitDatasetIterator(dataset.DatasetIterator):
       except StopIteration as e:
         raise ValueError(
             "Got unexpected StopIteration from parent when restoring"
-            f" checkpoint {state} on {self}."
+            f" checkpoint {cts_state} on {self}."
         ) from e
       self._remainder_element = _CtsElement(
-          parent_state=state.parent_state,  # pyrefly: ignore[missing-attribute]
+          parent_state=cts_state.parent_state,
           features=features,
-          slices=state.remainder_slices,  # pyrefly: ignore[missing-attribute]
+          slices=cts_state.remainder_slices,
       )
 
     self._state = self._checkpoint()
     # Advance until we have the same number of next calls.
     elements_from_buffer_after_checkpoint = (
-        state.elements_from_buffer_after_checkpoint  # pyrefly: ignore[missing-attribute]
+        cts_state.elements_from_buffer_after_checkpoint
     )
     timer = stats.Timer()
     with timer:

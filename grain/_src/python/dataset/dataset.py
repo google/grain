@@ -48,6 +48,7 @@ from __future__ import annotations
 import abc
 import builtins
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+import dataclasses
 import functools
 import json
 import sys
@@ -76,6 +77,25 @@ _api_usage_counter = monitoring.Counter(
 
 T = TypeVar("T")
 S = TypeVar("S")
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ValidationRequest:
+  """A request to validate an operation, as passed to `_validate_parents`.
+
+  Attributes:
+    operation: The name of the operation, such as `"batch"`. It is the name of
+      the dataset method that applies the operation, if there is one.
+    requester: The dataset or iterator that performs the operation and has its
+      parents validate it. It passes itself while it is constructed, so only its
+      type can be relied on: its attributes may not be set yet.
+    arguments: The arguments of the operation by name, as they were passed to
+      the requester. An argument that was not passed has its default value.
+  """
+
+  operation: str
+  requester: MapDataset | IterDataset | DatasetIterator
+  arguments: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
 
 class _Dataset:
@@ -112,7 +132,61 @@ class _Dataset:
     if not aggregated_seed:
       return None
     seed_sequence = np.random.SeedSequence(aggregated_seed)
-    return seed_sequence.generate_state(1, dtype=np.uint32)[0]
+    return seed_sequence.generate_state(1, dtype=np.uint32)[0]  # pyrefly: ignore[bad-return]
+
+  def _validate_parents(self, request: ValidationRequest) -> None:
+    """Validates `request` on this dataset and, recursively, on its parents.
+
+    When a dataset or iterator is constructed, it can call
+    `parent._validate_parents(request)` on its input dataset. The call reaches
+    the parent, its parents, and so on, and it returns or raises before the
+    constructor continues. Nothing is recorded on a dataset: a request is for
+    one operation and is validated on its own.
+
+    This implementation only forwards `request` to `_parents`. A dataset
+    overrides this method to reject an operation that must not be performed
+    on a dataset that is built on it: the override raises an error for it,
+    and otherwise calls `super()._validate_parents(request)`, so that its
+    parents validate `request` too. For example, `FilterMapDataset` rejects
+    the `batch` of a `MapDataset`, because it can discard elements. An
+    override that returns without calling `super()` accepts `request` for its
+    parents.
+
+    Limitations:
+
+    * Only `_parents` is followed. A dataset that keeps its input datasets in
+      another attribute does not forward `request` to them, unless it
+      overrides this method to do so. A dataset that does not call `__init__`
+      has no `_parents`. In both cases the validation stops there without an
+      error.
+    * A request goes from a dataset to its parents, never the other way: the
+      datasets that are built on a dataset do not exist yet when it is
+      constructed.
+    * A request is validated when the requester is constructed, and not again
+      when `_parents` changes afterwards, such as in `set_slice`.
+    * A dataset validates one request at a time. It does not know which other
+      operations are built on it, so it cannot reject a combination of them.
+
+    To add a validation:
+
+    1. In the constructor of the dataset or iterator that performs the
+       operation, call `parent._validate_parents` with a `ValidationRequest`
+       that has the name of the operation, `self` and the arguments as they
+       were passed. `BatchMapDataset` does this for `batch`.
+    2. In each dataset that does not support the operation, override this
+       method: raise an error for a request with that `operation`, and call
+       `super()._validate_parents(request)` otherwise. The rule is always
+       written in the parent, as "this operation must not be built on me".
+    3. If a dataset keeps its input datasets outside `_parents` and they must
+       validate requests, override this method there to forward `request` to
+       them.
+
+    Args:
+      request: The request to validate.
+    """
+    # Some datasets do not call `__init__` and thus do not have `_parents`.
+    for parent in getattr(self, "_parents", ()):
+      parent._validate_parents(request)  # pylint: disable=protected-access
 
   @property
   def _element_spec(self) -> Any:  # PyTree[ShapeDtypeStructProtocol]
@@ -828,37 +902,39 @@ class MapDataset(_Dataset, Generic[T], metaclass=MapDatasetMeta):
         parent=self, transform=transform, seed=seed
     )
 
-  def stateless_random_map(
+  def random_map_with_key(
       self,
-      transform: transforms.StatelessRandomMap | Callable[[T, Any], S],
+      transform: transforms.RandomMapWithKey | Callable[[T, Any], S],
       *,
       seed: int | None = None,
   ) -> MapDataset[Any]:
-    """Returns a dataset transformed with an immutable per-element PRNG key.
+    """Returns a dataset transformed by a random map that accepts a PRNG key.
 
     NOTE: This transformation is still experimental and the API may change.
     It's exposed to the public API just because there's no way to expose only to
     experimental users.
 
-    Unlike ``random_map`` (which passes a mutable ``np.random.Generator``),
-    ``stateless_random_map`` derives an immutable per-element PRNG key via
+    Unlike ``random_map`` (which passes a ``np.random.Generator``),
+    ``random_map_with_key`` derives a PRNG key for each element via
     ``transform.make_key_for_index(seed)`` and passes ``(element, key)`` to
-    ``transform.stateless_random_map``. Plain callables ``fn(element, key)`` are
-    wrapped in ``JaxStatelessRandomMap`` by default; other stateless PRNG
-    backends (such as ``TorchStatelessRandomMap``) can be passed directly.
+    ``transform.random_map_with_key``. A key is typically a pair of integer
+    seeds in a tensor, which the transform passes to the random functions of
+    its backend. Plain callables ``fn(element, key)`` are wrapped in
+    ``JaxRandomMapWithKey`` by default; transforms for other backends (such as
+    ``TorchRandomMapWithKey``) can be passed directly.
 
     Example usage::
 
       import jax
       ds = MapDataset.range(5).seed(42)
-      ds = ds.stateless_random_map(
+      ds = ds.random_map_with_key(
           lambda x, key: x + int(jax.random.randint(key, (), 5, 10))
       )
       set(ds).issubset(set(range(5, 15)))
 
     Args:
-      transform: Either a ``StatelessRandomMap`` implementation or a callable
-        ``fn(element, key)`` (wrapped in ``JaxStatelessRandomMap`` by default).
+      transform: Either a ``RandomMapWithKey`` implementation or a callable
+        ``fn(element, key)`` (wrapped in ``JaxRandomMapWithKey`` by default).
       seed: An optional non-negative 64-bit integer seed. Defaults to the seed
         derived from ``ds.seed(...)``.
 
@@ -871,7 +947,7 @@ class MapDataset(_Dataset, Generic[T], metaclass=MapDatasetMeta):
         random_map as random_map_dataset,
     )
     # pylint: enable=g-import-not-at-top
-    return random_map_dataset.StatelessRandomMapMapDataset(
+    return random_map_dataset.RandomMapWithKeyMapDataset(
         parent=self, transform=transform, seed=seed
     )
 
@@ -1367,36 +1443,38 @@ class IterDataset(_Dataset, Iterable[T], metaclass=IterDatasetMeta):
         parent=self, transform=transform, seed=seed
     )
 
-  def stateless_random_map(
+  def random_map_with_key(
       self,
-      transform: transforms.StatelessRandomMap | Callable[[T, Any], S],
+      transform: transforms.RandomMapWithKey | Callable[[T, Any], S],
       *,
       seed: int | None = None,
   ) -> IterDataset[Any]:
-    """Returns an iterable dataset transformed with an immutable PRNG key.
+    """Returns a dataset transformed by a random map that accepts a PRNG key.
 
     NOTE: This transformation is still experimental and the API may change.
     It's exposed to the public API just because there's no way to expose only to
     experimental users.
 
-    Unlike ``random_map`` (which passes a mutable ``np.random.Generator``),
-    ``stateless_random_map`` derives an immutable per-element PRNG key via
+    Unlike ``random_map`` (which passes a ``np.random.Generator``),
+    ``random_map_with_key`` derives a PRNG key for each element via
     ``transform.make_key_for_index(seed)`` and passes ``(element, key)`` to
-    ``transform.stateless_random_map``. Plain callables ``fn(element, key)`` are
-    wrapped in ``JaxStatelessRandomMap`` by default.
+    ``transform.random_map_with_key``. A key is typically a pair of integer
+    seeds in a tensor, which the transform passes to the random functions of
+    its backend. Plain callables ``fn(element, key)`` are wrapped in
+    ``JaxRandomMapWithKey`` by default.
 
     Example usage::
 
       import jax
       ds = MapDataset.range(5).to_iter_dataset().seed(42)
-      ds = ds.stateless_random_map(
+      ds = ds.random_map_with_key(
           lambda x, key: x + int(jax.random.randint(key, (), 5, 10))
       )
       set(ds).issubset(set(range(5, 15)))
 
     Args:
-      transform: Either a ``StatelessRandomMap`` implementation or a callable
-        ``fn(element, key)`` (wrapped in ``JaxStatelessRandomMap`` by default).
+      transform: Either a ``RandomMapWithKey`` implementation or a callable
+        ``fn(element, key)`` (wrapped in ``JaxRandomMapWithKey`` by default).
       seed: An optional non-negative 64-bit integer seed. Defaults to the seed
         derived from ``ds.seed(...)``.
 
@@ -1409,7 +1487,7 @@ class IterDataset(_Dataset, Iterable[T], metaclass=IterDatasetMeta):
         random_map as random_map_dataset,
     )
     # pylint: enable=g-import-not-at-top
-    return random_map_dataset.StatelessRandomMapIterDataset(
+    return random_map_dataset.RandomMapWithKeyIterDataset(
         parent=self, transform=transform, seed=seed
     )
 
@@ -1838,7 +1916,17 @@ class DatasetIterator(Iterator[T], abc.ABC):
 
   # pylint: enable=protected-access
 
-  def __del__(self):
+  def __del__(
+      self,
+      # Bound when the method is defined: the globals of this module may already
+      # be cleared when the interpreter is finalizing.
+      is_finalizing: Callable[[], bool] = sys.is_finalizing,
+  ):
+    if is_finalizing():
+      # The modules that `close` needs may already be torn down. The worker
+      # processes are closed before, when the interpreter exits, and the
+      # threads are daemon threads.
+      return
     self.close()
 
 
@@ -2035,8 +2123,8 @@ def apply_transformations(
         ds = ds.map(transformation)  # pyrefly: ignore[bad-assignment]
       case transforms.RandomMap():
         ds = ds.random_map(transformation)  # pyrefly: ignore[bad-assignment]
-      case transforms.StatelessRandomMap():
-        ds = ds.stateless_random_map(transformation)  # pyrefly: ignore[bad-assignment]
+      case transforms.RandomMapWithKey():
+        ds = ds.random_map_with_key(transformation)  # pyrefly: ignore[bad-assignment]
       case transforms.MapWithIndex():
         ds = ds.map_with_index(transformation)  # pyrefly: ignore[bad-assignment]
       case transforms.FlatMap():

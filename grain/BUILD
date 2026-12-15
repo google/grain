@@ -37,7 +37,6 @@ py_library(
         "@platforms//os:windows": ["//grain/_src/python/experimental/index_shuffle/python:index_shuffle_module.pyd"],
        "//conditions:default": ["//grain/_src/python/experimental/index_shuffle/python:index_shuffle_module.so"],
     }),
-    # Implicit build flag
     visibility = ["//visibility:public"],
     deps = [
         "//grain/_src/core:config",
@@ -72,6 +71,7 @@ py_library(
         "//grain/_src/python/experimental/example_packing:packing",
         "//grain/_src/python/experimental/torch:checkpoint",
         "//grain/_src/python/experimental/torch:dataset",
+        "//grain/_src/python/experimental/torch:device_put",
         "//grain/_src/python/experimental/torch:distributed",
         "//grain/_src/python/experimental/torch:options",
         "//grain/_src/python/experimental/torch:random_map",

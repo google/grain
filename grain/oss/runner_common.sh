@@ -46,6 +46,7 @@ build_and_test_grain() {
         --env AUDITWHEEL_PLATFORM="${AUDITWHEEL_PLATFORM}" \
         --env RUN_TESTS_WITH_BAZEL="${RUN_TESTS_WITH_BAZEL}" \
         --env IS_NIGHTLY="${IS_NIGHTLY}" \
+        --env GRAIN_RELEASE_VERSION="${GRAIN_RELEASE_VERSION}" \
         -v "${SOURCE_DIR}":"${OUTPUT_DIR}" \
         --name grain grain:"${PYTHON_VERSION}" \
         sh grain/oss/build_whl.sh

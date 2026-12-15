@@ -8,6 +8,11 @@ on:
         required: false
         default: true
         type: boolean
+      release_version:
+        description: 'Version to publish (e.g. 0.2.21). Overrides the version in pyproject.toml. Leave empty to use pyproject.toml.'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   call-workflow:
@@ -18,5 +23,6 @@ jobs:
     with:
       pypi_project_url: https://pypi.org/project/grain
       run_tests_with_bazel: ${{ inputs.run_tests_with_bazel }}
+      release_version: ${{ inputs.release_version }}
       is_nightly: false
       is_ci_tests: false

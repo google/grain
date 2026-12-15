@@ -13,7 +13,8 @@
 # limitations under the License.
 module(
     name = "grain",
-    version = "0.2.20",
+    # Temporary for nightlies; bump to 0.2.21 after the 0.2.20 release.
+    version = "0.2.20.1",
     repo_name = "com_google_grain",
 )
 

@@ -640,7 +640,17 @@ class GraphModeStatsTest(absltest.TestCase):
     # Visualization graph is constructed while iterating through pipeline.
     _ = list(ds)
     self.assertIsInstance(ds._stats, stats._VisualizationStats)
-    self._assert_visualization(ds, _MAP_DATASET_REPR)
+    # cloudpickle >= 3.1.3 sets co_filename="<dynamic-code>" for by-value
+    # pickled functions, omitting the "@ .../stats_test.py:<line>" suffix.
+    result = re.sub(
+        r" @ \.\.\./python/dataset/stats_test\.py:\d+",
+        "",
+        ds._stats._visualize_dataset_graph(),
+    )
+    expected = re.sub(
+        r" @ \.\.\./python/dataset/stats_test\.py:XXX", "", _MAP_DATASET_REPR
+    )
+    self.assertStartsWith(result, expected)
 
   @flagsaver.flagsaver(grain_py_dataset_visualization_output_dir=None)
   def test_dataset_visualization_with_output_dir_none(self):

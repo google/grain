@@ -27,13 +27,15 @@ List of Members
    :inherited-members:
    :undoc-members:
 
-.. autoclass:: TorchStatelessRandomMap
+.. autoclass:: TorchRandomMapWithKey
    :members:
 
 .. autoclass:: MultiprocessingOptions
    :members:
 
 .. autofunction:: mp_prefetch
+
+.. autofunction:: device_put
 
 .. autofunction:: get_process_index_and_count
 

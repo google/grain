@@ -14,6 +14,7 @@
 from collections.abc import Sequence
 from concurrent import futures
 import dataclasses
+import gc
 import logging as std_logging
 from multiprocessing import queues
 from multiprocessing import shared_memory
@@ -25,6 +26,7 @@ import traceback
 import types
 from typing import TypeVar
 from unittest import mock
+import weakref
 
 from absl import logging
 from absl.testing import absltest
@@ -328,6 +330,50 @@ class ProcessPrefetchIterDatasetTest(parameterized.TestCase):
     it = ds.__iter__()
     self.assertLen(list(it), 6)
     self.assertEmpty(list(it))
+
+  def test_exhausted_iterator_freed_without_gc(self):
+    gc.collect()
+    gc.disable()
+    self.addCleanup(gc.enable)
+
+    def _exhaust() -> weakref.ref:
+      parent_ds = dataset.MapDataset.range(1).to_iter_dataset()
+      ds = process_prefetch.ProcessPrefetchIterDataset(parent_ds, buffer_size=1)
+      it = ds.__iter__()
+      it_ref = weakref.ref(it)
+      for _ in it:
+        pass
+      return it_ref
+
+    it_ref = _exhaust()
+    self.assertIsNone(it_ref())
+
+  def test_error_iterator_freed_without_gc(self):
+    gc.collect()
+    gc.disable()
+    self.addCleanup(gc.enable)
+
+    def _failing_map(_: int) -> int:
+      raise ValueError('boom')
+
+    def _trigger_error() -> weakref.ref:
+      parent_ds = (
+          dataset.MapDataset.range(2).map(_failing_map).to_iter_dataset()
+      )
+      ds = process_prefetch.ProcessPrefetchIterDataset(parent_ds, buffer_size=1)
+      it = ds.__iter__()
+      it_ref = weakref.ref(it)
+      # Not assertRaises: it clears traceback frames, which hides the cycle.
+      try:
+        next(it)
+      except ValueError:
+        pass
+      else:
+        self.fail('Expected ValueError to be raised.')
+      return it_ref
+
+    it_ref = _trigger_error()
+    self.assertIsNone(it_ref())
 
   def test_worker_init_fn(self):
     def map_fn(x):

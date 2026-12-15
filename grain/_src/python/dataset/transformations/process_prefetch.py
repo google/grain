@@ -177,6 +177,18 @@ class ProcessPrefetchIterDataset(dataset.IterDataset[T]):
           f"`buffer_size` must be greater than 0, got {buffer_size}."
       )
     super().__init__(parent)
+    # A parent rejects it if its elements or transformations need more than
+    # what a Grain worker process provides.
+    parent._validate_parents(  # pylint: disable=protected-access
+        dataset.ValidationRequest(
+            operation="mp_prefetch",
+            requester=self,
+            arguments={
+                "buffer_size": buffer_size,
+                "worker_init_fn": worker_init_fn,
+            },
+        )
+    )
     self._buffer_size = buffer_size
     self._worker_init_fn = worker_init_fn
 
@@ -545,13 +557,15 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
         ):
           self._stop_prefetch()
         self._exhausted = True
-        if isinstance(err, StopIteration):
-          raise err
-        if err_traceback is not None:
+        if not isinstance(err, StopIteration) and err_traceback is not None:
           err = err.with_traceback(
               traceback_util.reconstruct_traceback(err_traceback)
           )
-        raise err
+        try:
+          raise err
+        finally:
+          # Break the `err -> __traceback__ -> __next__ frame -> err` cycle.
+          err = None
       self._state = state
       self._next_index = next_index
     with self._stats.record_self_time(offset_ns=timer.value()):
