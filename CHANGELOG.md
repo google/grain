@@ -124,6 +124,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     after a dataset was added to or removed from the mixture. Datasets are now
     matched by name, as when the shard count is unchanged: an added dataset
     starts from its beginning and the state of a removed one is ignored.
+  * Fixed `InterleaveDatasetIterator.set_state()` keeping references to the
+    passed-in state and later modifying it, which made `RepeatIterDataset`
+    over an interleave with more datasets than `cycle_length` produce wrong
+    elements from the third epoch on.
 
 ## Grain 0.2.19 (November 13, 2026)
 
@@ -157,10 +161,6 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     generate an equivalent sequence (backward compatibility is preserved).
   * Fixes Grain Prometheus telemetry metrics not being exported when
     `PROMETHEUS_MULTIPROC_DIR` is not set before import.
-  * Fixes `InterleaveDatasetIterator.set_state()` keeping references to the
-    passed-in state and later modifying it, which made `RepeatIterDataset`
-    over an interleave with more datasets than `cycle_length` produce wrong
-    elements from the third epoch on.
 
 ## Grain 0.2.18 (June 17, 2026)
 
