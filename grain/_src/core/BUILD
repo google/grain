@@ -15,6 +15,16 @@ py_library(
     ],
 )
 
+py_test(
+    name = "config_test",
+    srcs = ["config_test.py"],
+    deps = [
+        ":config",
+        "@abseil-py//absl/flags",
+        "@abseil-py//absl/testing:absltest",
+    ],
+)
+
 py_library(
     name = "constants",
     srcs = ["constants.py"],
