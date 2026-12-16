@@ -74,6 +74,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 * Deprecations:
 
 * Bug fixes:
+  * Fixed `MixedIterDataset.set_slice` to offset each slice's starting index in
+    the mixing sequence so multi-worker `mp_prefetch` interleaves sources
+    instead of producing same-source blocks from workers starting at index 0.
   * Fixed `ElasticIterator.close()` not closing the underlying iterator because
     it checked for `"_base_iterator"` instead of the cached property
     `"base_iterator"`.

@@ -202,11 +202,13 @@ class _MixedDatasetIterator(dataset.DatasetIterator[T]):
           | Mapping[str, dataset.DatasetIterator[T]]
       ),
       proportions: Sequence[int],
+      start_index: int = 0,
   ):
     flat_parents = tree_lib.flatten(parents)
     super().__init__(flat_parents)
     self._parents_structure = parents
     self._proportions = tuple(proportions)
+    self._start_index = start_index
     self._index = 0
     self._stop = False
 
@@ -219,7 +221,7 @@ class _MixedDatasetIterator(dataset.DatasetIterator[T]):
       raise StopIteration
     with self._stats.record_self_time():
       input_index, _ = _dataset_and_key_of_next_element(
-          self._index, self._proportions
+          self._start_index + self._index, self._proportions
       )
     self._index += 1
     try:
@@ -384,14 +386,19 @@ class MixedIterDataset(dataset.IterDataset[T]):
       proportions = _float_to_int_proportions(proportions)
     assert len(flat_parents) == len(proportions)
     self._proportions = proportions
+    self._start_index = 0
 
   def __iter__(self) -> dataset.DatasetIterator[T]:
     return _MixedDatasetIterator(
         tree_lib.map_structure(lambda p: p.__iter__(), self._parents_structure),
         proportions=self._proportions,
+        start_index=self._start_index,
     )
 
   def set_slice(self, sl: slice, sequential_slice: bool = False) -> None:
+    step = sl.step if sl.step is not None and sl.step > 0 else 1
+    start = sl.start if sl.start is not None and sl.start > 0 else 0
+    self._start_index = self._start_index * step + start
     for parent in self._parents:
       dataset.set_slice(parent, sl, sequential_slice)  # pyrefly: ignore[bad-argument-type]
 
