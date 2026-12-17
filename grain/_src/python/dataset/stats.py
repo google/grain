@@ -45,6 +45,21 @@ from grain.proto import execution_summary_pb2
 # Registry of weak references to output dataset iterators for collecting
 # execution stats.
 _iter_weakref_registry = set()
+_suppress_output_registration = threading.local()
+# Serializes stats reinitialization from `_profiling_monitor` against worker
+# startup attaching `stats_out_queue` so concurrent toggles never drop it.
+_reinitialize_stats_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _suppress_registry_registration():
+  """Suppresses output-registry insertion for child Stats on this thread."""
+  prev = getattr(_suppress_output_registration, "active", False)
+  _suppress_output_registration.active = True
+  try:
+    yield
+  finally:
+    _suppress_output_registration.active = prev
 
 
 class NodeType(enum.Enum):
@@ -86,7 +101,6 @@ T = TypeVar("T")
 # Time between two consecutive monitoring reports.
 _REPORTING_PERIOD_SEC = 5
 _LOG_EXECUTION_SUMMARY_PERIOD_SEC = 60
-_WORKER_QUEUE_TIMEOUT_SEC = 2
 # Stop reporting if there has been no statistics updates for this long.
 _REPORTING_TIMEOUT_SEC = 120
 
@@ -600,17 +614,27 @@ class Stats(abc.ABC):
     self._parents = parents
     # Mark parent nodes as non-outputs. Nodes that are not updated are the
     # output nodes.
-    self._is_output = True
-    _iter_weakref_registry.add(config.iter_weakref)
+    if getattr(_suppress_output_registration, "active", False):
+      self._is_output = False
+    else:
+      self._is_output = True
+      if config.iter_weakref is not None:
+        _iter_weakref_registry.add(config.iter_weakref)
+    self._set_parents(parents)
+
+  def _set_parents(self, parents: Sequence[Stats]) -> None:
+    """Updates parent stats and removes them from the output registry."""
+    self._parents = parents
+    # pylint: disable=protected-access
     for p in parents:
       p._is_output = False
       _iter_weakref_registry.discard(p._config.iter_weakref)
+    # pylint: enable=protected-access
 
   @property
   def output_spec(self) -> Any:
-    if self._config.transform_mutates_spec:
+    if self._config.transform_mutates_spec or not self._parents:
       return self._self_output_spec
-    assert self._parents
     return self._parents[0].output_spec
 
   @contextlib.contextmanager
@@ -797,6 +821,9 @@ class _NullStats(_DefaultStats):
     self._parents = ()
     self._is_output = False
 
+  def _set_parents(self, parents: Sequence[Stats]) -> None:
+    pass
+
 
 _NULL_STATS = _NullStats()
 
@@ -864,6 +891,7 @@ class _ExecutionStats(_VisualizationStats):
     self._summary_dispatcher_thread = None
     self._reporting_thread_init_lock = threading.Lock()
     self._summary_dispatcher_thread_init_lock = threading.Lock()
+    self._report_lock = threading.Lock()
     self._summary = execution_summary_pb2.ExecutionSummary.Node(
         min_processing_time_ns=sys.maxsize,
         max_processing_time_ns=0,
@@ -875,8 +903,23 @@ class _ExecutionStats(_VisualizationStats):
   def __reduce__(self):
     return _ExecutionStats, (self._config, self._parents)
 
+  def _is_active_stats(self) -> bool:
+    """Returns False if the owning iterator replaced this stats instance."""
+    if self._config.iter_weakref is None:
+      return True
+    iter_obj = self._config.iter_weakref()
+    if iter_obj is None:
+      return False
+    iter_dict = getattr(iter_obj, "__dict__", None)
+    if iter_dict is not None and "_stats" in iter_dict:
+      return iter_dict["_stats"] is self
+    return True
+
   def _should_report(self):
-    return time.time() - self._last_update_time < _REPORTING_TIMEOUT_SEC
+    return (
+        self._is_active_stats()
+        and time.time() - self._last_update_time < _REPORTING_TIMEOUT_SEC
+    )
 
   def _reporting_loop(self):
     while self._should_report():
@@ -884,7 +927,7 @@ class _ExecutionStats(_VisualizationStats):
       # A node can be marked as non-output after the corresponding
       # transformation started processing elements -- we do not control the
       # initialization time.
-      if not self._is_output:
+      if not self._is_output or not self._is_active_stats():
         return
       self.report()
 
@@ -895,15 +938,31 @@ class _ExecutionStats(_VisualizationStats):
       raise ValueError(
           "Worker failed to report summary, `stats_out_queue` is None"
       )
+    first = True
     while self._should_report():
-      time.sleep(_REPORTING_PERIOD_SEC)
+      sleep_sec = (
+          min(0.5, _REPORTING_PERIOD_SEC) if first else _REPORTING_PERIOD_SEC
+      )
+      time.sleep(sleep_sec)
+      first = False
+      if not self._is_active_stats():
+        return
+      summary = self._get_execution_summary()
       try:
-        stats_queue.put(self._get_execution_summary())
+        stats_queue.put_nowait(summary)
       except queue.Full:
-        logging.info(
-            "Couldn't send execution summary from child process. Queue full"
-        )
-        pass
+        # Keep the newest summary when the main process has not drained the
+        # queue yet, without blocking the worker thread.
+        try:
+          stats_queue.get_nowait()
+        except queue.Empty:
+          pass
+        try:
+          stats_queue.put_nowait(summary)
+        except queue.Full:
+          logging.info(
+              "Couldn't send execution summary from child process. Queue full"
+          )
 
   def _logging_execution_summary_loop(self) -> None:
     """Logs the execution summary periodically."""
@@ -912,7 +971,7 @@ class _ExecutionStats(_VisualizationStats):
       # A node can be marked as non-output after the corresponding
       # transformation started processing elements -- we do not control the
       # initialization time.
-      if not self._is_output:
+      if not self._is_output or not self._is_active_stats():
         return
       if self._last_update_time > self._last_report_time:
         self._last_report_time = time.time()  # pyrefly: ignore[bad-assignment]
@@ -957,6 +1016,7 @@ class _ExecutionStats(_VisualizationStats):
 
   def _get_execution_summary(self) -> execution_summary_pb2.ExecutionSummary:
     """Returns ExecutionStats Summary for the dataset pipeline."""
+    self.report()
     execution_summary = execution_summary_pb2.ExecutionSummary()
     result, _ = self._build_execution_summary(execution_summary, 0)
     _populate_wait_time_ratio(result)
@@ -1004,27 +1064,30 @@ class _ExecutionStats(_VisualizationStats):
               self._summary_dispatcher_thread.start()
 
   def report(self):
-    while self._self_times_buffer:
-      recorded_self_time = self._self_times_buffer.pop()
-      if recorded_self_time.num_elements <= 0:
-        continue
+    with self._report_lock:
+      while self._self_times_buffer:
+        recorded_self_time = self._self_times_buffer.pop()
+        if recorded_self_time.num_elements <= 0:
+          continue
 
-      self._summary.num_produced_elements += recorded_self_time.num_elements
-      self._summary.total_processing_time_ns += recorded_self_time.duration_ns
-      per_element_duration_ns = (
-          recorded_self_time.duration_ns // recorded_self_time.num_elements
-      )
-      self._summary.min_processing_time_ns = min(
-          self._summary.min_processing_time_ns, per_element_duration_ns
-      )
-      self._summary.max_processing_time_ns = max(
-          self._summary.max_processing_time_ns, per_element_duration_ns
-      )
-      _self_time_ns_histogram.Record(per_element_duration_ns, self._config.name)
-    while self._consumed_memory_buffer:
-      self._summary.bytes_consumed += self._consumed_memory_buffer.pop()
-    while self._produced_memory_buffer:
-      self._summary.bytes_produced += self._produced_memory_buffer.pop()
+        self._summary.num_produced_elements += recorded_self_time.num_elements
+        self._summary.total_processing_time_ns += recorded_self_time.duration_ns
+        per_element_duration_ns = (
+            recorded_self_time.duration_ns // recorded_self_time.num_elements
+        )
+        self._summary.min_processing_time_ns = min(
+            self._summary.min_processing_time_ns, per_element_duration_ns
+        )
+        self._summary.max_processing_time_ns = max(
+            self._summary.max_processing_time_ns, per_element_duration_ns
+        )
+        _self_time_ns_histogram.Record(
+            per_element_duration_ns, self._config.name
+        )
+      while self._consumed_memory_buffer:
+        self._summary.bytes_consumed += self._consumed_memory_buffer.pop()
+      while self._produced_memory_buffer:
+        self._summary.bytes_produced += self._produced_memory_buffer.pop()
     for p in self._parents:
       p.report()
 
@@ -1047,29 +1110,39 @@ class _MPPrefetchExecutionStats(_ExecutionStats):
   def __init__(self, config: StatsConfig, parents: Sequence[Stats]):
     super().__init__(config, parents)
     self._merged_summary_from_workers = execution_summary_pb2.ExecutionSummary()
+    self._last_worker_summaries: dict[
+        int, execution_summary_pb2.ExecutionSummary
+    ] = {}
 
   def _get_merged_summary_from_workers(
       self,
   ) -> execution_summary_pb2.ExecutionSummary:
     """Calculates the aggregated execution summary from all workers."""
-    aggregated_summary_from_workers = execution_summary_pb2.ExecutionSummary()
     stats_in_queues = self._config.stats_in_queues
-    for worker_index, worker_queue in enumerate(stats_in_queues):  # pyrefly: ignore[not-iterable]
-      try:
-        summary_from_worker = worker_queue.get(
-            timeout=_WORKER_QUEUE_TIMEOUT_SEC
-        )
-        # Combine the summary from all workers into a single summary.
+    if not stats_in_queues:
+      return self._merged_summary_from_workers
+    aggregated_summary_from_workers = execution_summary_pb2.ExecutionSummary()
+    any_found = False
+    for worker_index, worker_queue in enumerate(stats_in_queues):
+      latest_summary = None
+      while True:
+        try:
+          latest_summary = worker_queue.get_nowait()
+        except queue.Empty:
+          break
+      if latest_summary is not None:
+        self._last_worker_summaries[worker_index] = latest_summary
+      else:
+        latest_summary = self._last_worker_summaries.get(worker_index)
+      if latest_summary is not None:
+        any_found = True
+        worker_summary_copy = execution_summary_pb2.ExecutionSummary()
+        worker_summary_copy.CopyFrom(latest_summary)
         aggregated_summary_from_workers = stats_utils.merge_execution_summaries(
-            aggregated_summary_from_workers, summary_from_worker
+            aggregated_summary_from_workers, worker_summary_copy
         )
-      except queue.Empty:
-        logging.warning(
-            "Couldn't get execution summary from the child process %i",
-            worker_index,
-        )
-        return self._merged_summary_from_workers
-    self._merged_summary_from_workers = aggregated_summary_from_workers
+    if any_found:
+      self._merged_summary_from_workers = aggregated_summary_from_workers
     return self._merged_summary_from_workers
 
   def _build_execution_summary(
