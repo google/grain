@@ -739,6 +739,57 @@ class MixedIterDatasetTest(parameterized.TestCase):
     expected = [0, 10, 2, 12, 4, 14, 6, 16, 8, 18]
     self.assertEqual(actual, expected)
 
+  def test_set_slice_offsets_mixing_sequence(self):
+    def make_mix():
+      ds1 = [
+          dataset.MapDataset.range(i, 10, 4).to_iter_dataset() for i in range(4)
+      ]
+      ds2 = [
+          dataset.MapDataset.range(i + 10, 20, 4).to_iter_dataset()
+          for i in range(4)
+      ]
+      return mix.MixedIterDataset(
+          [
+              interleave.InterleaveIterDataset(ds1, cycle_length=2),
+              interleave.InterleaveIterDataset(ds2, cycle_length=2),
+          ],
+          proportions=[1, 1],
+      )
+
+    slice0 = make_mix()
+    slice0.set_slice(slice(0, None, 2))
+    slice1 = make_mix()
+    slice1.set_slice(slice(1, None, 2))
+
+    self.assertEqual(list(slice0), [0, 10, 2, 12, 4, 14, 6, 16, 8, 18])
+    self.assertEqual(list(slice1), [11, 1, 13, 3, 15, 5, 17, 7, 19, 9])
+
+    # Checkpointing preserves both the 0-based yielded index and slice offset.
+    it = slice1.__iter__()
+    prefix = [next(it) for _ in range(3)]
+    state = it.get_state()
+    self.assertEqual(state["index"], 3)
+    restored = slice1.__iter__()
+    restored.set_state(state)
+    self.assertEqual(prefix + list(restored), list(slice1))
+
+  def test_nested_set_slice_offsets_uniquely(self):
+    def make_mix():
+      ds1 = dataset.MapDataset.range(0, 100).to_iter_dataset()
+      ds2 = dataset.MapDataset.range(100, 200).to_iter_dataset()
+      return mix.MixedIterDataset([ds1, ds2], proportions=[0.7, 0.3])
+
+    first_sources = []
+    for shard in range(2):
+      for worker in range(2):
+        ds = make_mix()
+        ds.set_slice(slice(shard, None, 2))
+        ds.set_slice(slice(worker, None, 2))
+        first_sources.append(next(iter(ds)) // 100)
+    base_it = iter(make_mix())
+    expected = [next(base_it) // 100 for _ in range(4)]
+    self.assertEqual(first_sources, expected)
+
   def test_get_set_shard_states(self):
     ds1 = [
         dataset.MapDataset.range(i, 10, 4).to_iter_dataset() for i in range(4)

@@ -1190,6 +1190,38 @@ class MultiprocessingPrefetchTest(parameterized.TestCase):
     # it would be killed after the timeout and have a negative exit code.
     self.assertEqual(worker.exitcode, 0)
 
+  def test_mix_mp_prefetch_interleaves_sources_across_workers(self):
+    ds_a = dataset.MapDataset.range(0, 1000).to_iter_dataset()
+    ds_b = dataset.MapDataset.range(1000, 2000).to_iter_dataset()
+    mixed = dataset.IterDataset.mix([ds_a, ds_b], weights=[0.7, 0.3])
+    prefetched = process_prefetch.multiprocess_prefetch(
+        mixed, num_workers=4, buffer_size=4
+    )
+
+    it = prefetched.__iter__()
+    try:
+      elems = [next(it) for _ in range(32)]
+      state = it.get_state()
+      expected_tail = [next(it) for _ in range(16)]
+    finally:
+      it.close()
+
+    # Each 4-worker round draws from consecutive mixing offsets rather than
+    # starting every worker at index 0, so every round contains both sources.
+    sources = [e // 1000 for e in elems]
+    for i in range(0, len(sources), 4):
+      round_sources = sources[i : i + 4]
+      self.assertIn(0, round_sources)
+      self.assertIn(1, round_sources)
+
+    restored = prefetched.__iter__()
+    try:
+      restored.set_state(state)
+      actual_tail = [next(restored) for _ in range(16)]
+    finally:
+      restored.close()
+    self.assertEqual(actual_tail, expected_tail)
+
 
 if __name__ == '__main__':
   absltest.main()
