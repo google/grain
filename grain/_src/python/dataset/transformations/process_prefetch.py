@@ -254,8 +254,10 @@ def _put_dataset_elements_in_buffer(
       ds.enable_shared_memory_output()
     it = ds.__iter__()
     min_shm_size = it._ctx.dataset_options.min_shm_size  # pylint: disable=protected-access
-    # Set the stats queue in worker process to send stats to the main process.
-    it._stats._config.stats_out_queue = stats_out_queue  # pylint: disable=protected-access
+    # Set the stats queue in worker process to send stats to the main process,
+    # synchronized against concurrent on-demand stats reinitialization.
+    with dataset_stats._reinitialize_stats_lock:  # pylint: disable=protected-access
+      it._stats._config.stats_out_queue = stats_out_queue  # pylint: disable=protected-access
     parent_exhausted = False
     next_index: int | None = 0
     while not should_stop.is_set():
@@ -426,6 +428,28 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
   def _initialize_stats(
       self, execution_tracking_mode: base.ExecutionTrackingMode
   ):
+    if dataset_stats.stats_are_permanently_disabled():
+      self._stats = dataset_stats._NULL_STATS
+      return self._stats
+    already_initialized = "_stats" in self.__dict__
+    mode_changed = (
+        already_initialized
+        or execution_tracking_mode
+        != self._ctx.dataset_options.execution_tracking_mode
+    )
+    if mode_changed:
+      self._ctx.dataset_options = base.DatasetOptions(
+          execution_tracking_mode=execution_tracking_mode
+      ).merge(self._ctx.dataset_options)
+    if execution_tracking_mode == base.ExecutionTrackingMode.STAGE_TIMING and (
+        mode_changed or getattr(dataset_stats, "_profiling_active", False)
+    ):
+      self._stop_profiling_event.clear()
+      self._start_profiling_event.set()
+    elif mode_changed and already_initialized:
+      self._start_profiling_event.clear()
+      self._stop_profiling_event.set()
+
     # This method is needed to set `is_prefetch` to `True` in the stats config.
     stats_config = dataset_stats.StatsConfig(
         name=str(self),
@@ -438,15 +462,19 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
 
     # If the stats object has already been initialized, copy the queues from
     # the original stats object to the new stats object.
-    if "_stats" in self.__dict__:
+    output_spec = None
+    if already_initialized:
       stats_config.stats_out_queue = self._stats._config.stats_out_queue
       stats_config.stats_in_queues = self._stats._config.stats_in_queues
+      output_spec = self._stats.output_spec
 
-    return dataset_stats.make_stats(
+    self._stats = dataset_stats.make_stats(
         stats_config,
         [],
         execution_tracking_mode=execution_tracking_mode,
     )
+    self._stats._self_output_spec = output_spec
+    return self._stats
 
   @functools.cached_property
   def _stats(self):
@@ -519,6 +547,9 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
     return exit_code is not None and exit_code != 0
 
   @dataset_stats.record_next_duration_if_output
+  @dataset_stats.trace_input_pipeline_next(
+      stage_category=dataset_stats.IPL_CAT_PREFETCH
+  )
   def __next__(self):
     if self._exhausted:
       raise StopIteration
@@ -570,7 +601,9 @@ class ProcessPrefetchDatasetIterator(dataset.DatasetIterator[T]):
       self._next_index = next_index
     with self._stats.record_self_time(offset_ns=timer.value()):
       element = self._stats.record_bytes_produced(element)
-      return shared_memory_array.open_from_shm(element)
+      return self._stats.record_output_spec(
+          shared_memory_array.open_from_shm(element)
+      )
 
   def close(self):
     """Stops the iterator. No further calls to the iterator are expected."""

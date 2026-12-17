@@ -23,6 +23,7 @@ import multiprocessing as mp
 from grain._src.python import options
 from grain._src.python.dataset import base
 from grain._src.python.dataset import dataset
+from grain._src.python.dataset import stats
 from grain._src.python.dataset.transformations import interleave
 from grain._src.python.dataset.transformations import prefetch
 from grain._src.python.dataset.transformations import repeat
@@ -276,6 +277,481 @@ class _InterleaveIterDatasetTestBase(parameterized.TestCase):
     node_names = [node.name for node in summary.nodes.values()]
     self.assertLen(node_names, 1)
     self.assertIn("Interleave", node_names[0])
+
+  def test_interleave_registry_excludes_internal_and_child_iterators(self):
+    stats._iter_weakref_registry.clear()
+    ds1 = dataset.MapDataset.range(100).map(lambda x: x + 1).to_iter_dataset()
+    ds2 = dataset.MapDataset.range(100).map(lambda x: x + 2).to_iter_dataset()
+    ds = self._create_dataset([ds1, ds2], cycle_length=2)
+    it = ds.__iter__()
+    try:
+      next(it)
+      next(it)
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it])
+    finally:
+      it.close()
+
+  def test_interleave_propagates_stage_timing_to_children(self):
+    stats._iter_weakref_registry.clear()
+    read_opts = options.ReadOptions(num_threads=1, prefetch_buffer_size=2)
+    ds1 = (
+        dataset.MapDataset.range(100)
+        .map(lambda x: x + 1)
+        .to_iter_dataset(read_opts)
+    )
+    ds2 = (
+        dataset.MapDataset.range(100)
+        .map(lambda x: x + 2)
+        .to_iter_dataset(read_opts)
+    )
+    ds3 = (
+        dataset.MapDataset.range(100)
+        .map(lambda x: x + 3)
+        .to_iter_dataset(read_opts)
+    )
+    ds = self._create_dataset([ds1, ds2, ds3], cycle_length=2)
+    it = ds.__iter__()
+    try:
+      # Pull one element while tracking is disabled so slot 0 is initialized
+      # and slot 1 is still unpopulated.
+      next(it)
+      self.assertIsInstance(it._stats, stats._DefaultStats)
+
+      it._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      self.assertIsInstance(it._stats, stats._InterleaveExecutionStats)
+      self.assertIsNotNone(it._iterators_in_use[0])
+      self.assertIsInstance(
+          it._iterators_in_use[0]._stats, stats._ExecutionStats
+      )
+
+      # Advance past the small prefetch buffers to exercise both already-active
+      # and lazily attached children under STAGE_TIMING.
+      for _ in range(10):
+        next(it)
+
+      summary = dataset.get_execution_summary(it)
+      node_names = {node.name for node in summary.nodes.values()}
+      for expected_node in (
+          "RangeMapDataset",
+          "MapMapDataset",
+          "PrefetchDatasetIterator",
+          "ThreadPrefetchDatasetIterator",
+          "Interleave",
+      ):
+        self.assertTrue(
+            any(expected_node in name for name in node_names),
+            msg=f"Missing {expected_node} in {node_names}",
+        )
+      map_nodes = [
+          node
+          for node in summary.nodes.values()
+          if "MapMapDataset" in node.name
+      ]
+      self.assertNotEmpty(map_nodes)
+      self.assertGreater(map_nodes[0].num_produced_elements, 0)
+      self.assertGreater(map_nodes[0].total_processing_time_ns, 0)
+
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it])
+
+      it._initialize_stats(base.ExecutionTrackingMode.DISABLED)
+      self.assertIsInstance(it._stats, stats._DefaultStats)
+    finally:
+      it.close()
+
+  def test_interleave_execution_summary_before_first_element(self):
+    read_opts = options.ReadOptions(num_threads=1, prefetch_buffer_size=2)
+    ds1 = (
+        dataset.MapDataset.range(10)
+        .map(lambda x: x + 1)
+        .to_iter_dataset(read_opts)
+    )
+    ds2 = (
+        dataset.MapDataset.range(10)
+        .map(lambda x: x + 2)
+        .to_iter_dataset(read_opts)
+    )
+    ds = self._create_dataset([ds1, ds2], cycle_length=2)
+    it = ds.__iter__()
+    try:
+      it._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      summary = dataset.get_execution_summary(it)
+      self.assertNotEmpty(summary.nodes)
+      self.assertTrue(
+          any("Interleave" in node.name for node in summary.nodes.values())
+      )
+    finally:
+      it.close()
+
+  def test_interleave_get_state_and_set_state_stats_and_registry(self):
+    read_opts = options.ReadOptions(num_threads=1, prefetch_buffer_size=2)
+    ds1 = (
+        dataset.MapDataset.range(50)
+        .map(lambda x: x + 1)
+        .to_iter_dataset(read_opts)
+    )
+    ds2 = (
+        dataset.MapDataset.range(50)
+        .map(lambda x: x + 2)
+        .to_iter_dataset(read_opts)
+    )
+    ds = self._create_dataset([ds1, ds2], cycle_length=2)
+
+    stats._iter_weakref_registry.clear()
+    it1 = ds.__iter__()
+    try:
+      # `get_state()` before the first `next()` populates `_iterators_in_use`
+      # with `start_prefetch=False`.
+      state = it1.get_state()
+      it1._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      for _ in range(8):
+        next(it1)
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it1])
+      summary1 = dataset.get_execution_summary(it1)
+      map_nodes1 = [
+          n for n in summary1.nodes.values() if "MapMapDataset" in n.name
+      ]
+      self.assertNotEmpty(map_nodes1)
+      self.assertGreater(map_nodes1[0].num_produced_elements, 0)
+    finally:
+      it1.close()
+
+    stats._iter_weakref_registry.clear()
+    it2 = ds.__iter__()
+    try:
+      # `set_state()` also populates `_iterators_in_use` with
+      # `start_prefetch=False`. First advance in default mode to verify
+      # `start_prefetch()` and `__next__()` do not leak children and attach
+      # them before `STAGE_TIMING` is toggled on.
+      it2.set_state(state)
+      next(it2)
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it2])
+      it2._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      for _ in range(8):
+        next(it2)
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it2])
+      summary2 = dataset.get_execution_summary(it2)
+      map_nodes2 = [
+          n for n in summary2.nodes.values() if "MapMapDataset" in n.name
+      ]
+      self.assertNotEmpty(map_nodes2)
+      self.assertGreater(map_nodes2[0].num_produced_elements, 0)
+    finally:
+      it2.close()
+
+  def test_interleave_attaches_child_stats_before_child_next_after_set_state(
+      self,
+  ):
+    observed = []
+
+    class RecordingIterator(dataset.DatasetIterator[int]):
+
+      def __init__(self, start: int):
+        super().__init__()
+        self._start = start
+        self._step = 0
+
+      def __next__(self) -> int:
+        # Evaluating `self._stats` inside `__next__` simulates a child iterator
+        # (such as `ProcessPrefetchDatasetIterator`) whose `_stats` is only
+        # accessed during `__next__`.
+        child_stats = self._stats
+        in_registry = any(
+            ref is not None and ref() is self
+            for ref in list(stats._iter_weakref_registry)
+        )
+        observed.append((
+            child_stats._is_output,
+            in_registry,
+            isinstance(child_stats, stats._ExecutionStats),
+        ))
+        val = self._start + self._step
+        self._step += 1
+        return val
+
+      def get_state(self):
+        return {"step": self._step}
+
+      def set_state(self, state):
+        self._step = state["step"]
+
+    class RecordingDataset(dataset.IterDataset[int]):
+
+      def __init__(self, start: int):
+        super().__init__()
+        self._start = start
+
+      def __iter__(self) -> dataset.DatasetIterator[int]:
+        return RecordingIterator(self._start)
+
+    ds = self._create_dataset(
+        [RecordingDataset(0), RecordingDataset(100)],
+        cycle_length=2,
+        iter_buffer_size=0,
+    )
+    src_it = ds.__iter__()
+    try:
+      state = src_it.get_state()
+    finally:
+      src_it.close()
+
+    stats._iter_weakref_registry.clear()
+    observed.clear()
+    it = ds.__iter__()
+    try:
+      # Initialize `it._stats` before `set_state()` populates
+      # `_iterators_in_use` with fresh child iterators whose `_stats` have not
+      # been evaluated yet.
+      it._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      it.set_state(state)
+      self.assertEqual(next(it), 0)
+      self.assertEqual(next(it), 100)
+      self.assertLen(observed, 2)
+      for is_output, in_registry, is_execution_stats in observed:
+        self.assertFalse(is_output)
+        self.assertFalse(in_registry)
+        self.assertTrue(is_execution_stats)
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it])
+    finally:
+      it.close()
+
+  def test_interleave_stats_toggle_atomic_with_next(self):
+    stats._iter_weakref_registry.clear()
+    read_opts = options.ReadOptions(num_threads=1, prefetch_buffer_size=2)
+    ds1 = (
+        dataset.MapDataset.range(100)
+        .repeat()
+        .map(lambda x: x + 1)
+        .to_iter_dataset(read_opts)
+    )
+    ds2 = (
+        dataset.MapDataset.range(100)
+        .repeat()
+        .map(lambda x: x + 2)
+        .to_iter_dataset(read_opts)
+    )
+    ds = self._create_dataset([ds1, ds2], cycle_length=2)
+    it = ds.__iter__()
+    try:
+      # Populate both slots and enable STAGE_TIMING.
+      next(it)
+      next(it)
+      it._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      child0 = it._iterators_in_use[0]
+      child1 = it._iterators_in_use[1]
+      self.assertIsNotNone(child0)
+      self.assertIsNotNone(child1)
+      self.assertIsInstance(child0._stats, stats._ExecutionStats)
+      self.assertIsInstance(child1._stats, stats._ExecutionStats)
+
+      # Pause `_initialize_stats(DISABLED)` after updating `child0` and before
+      # replacing `it._stats`, verifying a concurrent consumer `next()` blocks
+      # until the transition completes instead of reverting `child0`.
+      child0_updated = threading.Event()
+      release_toggle = threading.Event()
+      consumer_started = threading.Event()
+      consumer_done = threading.Event()
+      orig_child0_init = child0._initialize_stats
+
+      def slow_child0_init(mode):
+        res = orig_child0_init(mode)
+        if mode == base.ExecutionTrackingMode.DISABLED:
+          child0_updated.set()
+          release_toggle.wait(timeout=5.0)
+        return res
+
+      errors = []
+
+      def run_toggle():
+        try:
+          it._initialize_stats(base.ExecutionTrackingMode.DISABLED)
+        except Exception as e:  # pylint: disable=broad-except
+          errors.append(e)
+
+      def run_consumer():
+        try:
+          consumer_started.set()
+          next(it)
+        except Exception as e:  # pylint: disable=broad-except
+          errors.append(e)
+        finally:
+          consumer_done.set()
+
+      with mock.patch.object(
+          child0, "_initialize_stats", side_effect=slow_child0_init
+      ):
+        toggle_thread = threading.Thread(target=run_toggle)
+        toggle_thread.start()
+        self.assertTrue(child0_updated.wait(timeout=5.0))
+
+        consumer_thread = threading.Thread(target=run_consumer)
+        consumer_thread.start()
+        self.assertTrue(consumer_started.wait(timeout=5.0))
+        self.assertFalse(consumer_done.wait(timeout=0.05))
+
+        release_toggle.set()
+        toggle_thread.join(timeout=5.0)
+        consumer_thread.join(timeout=5.0)
+
+      self.assertEmpty(errors)
+      self.assertFalse(toggle_thread.is_alive())
+      self.assertFalse(consumer_thread.is_alive())
+      self.assertIsInstance(it._stats, stats._DefaultStats)
+      self.assertIsInstance(child0._stats, stats._DefaultStats)
+      self.assertIsInstance(child1._stats, stats._DefaultStats)
+      for p in it._stats._parents:
+        self.assertIsInstance(p, stats._DefaultStats)
+
+      # Stress rapid concurrent mode toggles alongside `next()` and summary
+      # collection.
+      stop_toggling = threading.Event()
+
+      def toggle_loop():
+        try:
+          for _ in range(20):
+            it._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+            it._initialize_stats(base.ExecutionTrackingMode.DISABLED)
+        except Exception as e:  # pylint: disable=broad-except
+          errors.append(e)
+        finally:
+          stop_toggling.set()
+
+      stress_thread = threading.Thread(target=toggle_loop)
+      stress_thread.start()
+      while not stop_toggling.is_set():
+        next(it)
+        cur_stats = it._stats
+        if isinstance(cur_stats, stats._ExecutionStats):
+          _ = cur_stats._get_execution_summary()
+      stress_thread.join(timeout=5.0)
+
+      self.assertEmpty(errors)
+      self.assertIsInstance(it._stats, stats._DefaultStats)
+      for child in it._iterators_in_use:
+        if child is not None:
+          self.assertIsInstance(child._stats, stats._DefaultStats)
+      registered = [
+          ref()
+          for ref in stats._iter_weakref_registry
+          if ref is not None and ref() is not None
+      ]
+      self.assertEqual(registered, [it])
+    finally:
+      it.close()
+
+  def test_interleave_sync_child_stats_proxy_does_not_reinitialize_each_step(
+      self,
+  ):
+    class ForwardingProxyIterator(dataset.DatasetIterator[int]):
+
+      # pylint: disable=super-init-not-called
+      def __init__(self, inner: dataset.DatasetIterator[int]):
+        self._inner = inner
+        self.init_calls = 0
+
+      # pylint: enable=super-init-not-called
+
+      def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+      def _initialize_stats(self, execution_tracking_mode):
+        self.init_calls += 1
+        return self._inner._initialize_stats(execution_tracking_mode)
+
+      @property
+      def _stats(self):
+        return self._inner._stats
+
+      def __next__(self) -> int:
+        return next(self._inner)
+
+      def start_prefetch(self) -> None:
+        self._inner.start_prefetch()
+
+      def close(self) -> None:
+        self._inner.close()
+
+      def get_state(self):
+        return self._inner.get_state()
+
+      def set_state(self, state):
+        self._inner.set_state(state)
+
+    stats._iter_weakref_registry.clear()
+    read_opts = options.ReadOptions(num_threads=1, prefetch_buffer_size=2)
+    ds1 = (
+        dataset.MapDataset.range(50)
+        .map(lambda x: x + 1)
+        .to_iter_dataset(read_opts)
+    )
+    ds2 = (
+        dataset.MapDataset.range(50)
+        .map(lambda x: x + 2)
+        .to_iter_dataset(read_opts)
+    )
+    ds = self._create_dataset([ds1, ds2], cycle_length=2)
+    it = ds.__iter__()
+    try:
+      next(it)
+      next(it)
+      proxies = [
+          ForwardingProxyIterator(child)
+          for child in it._iterators_in_use
+          if child is not None
+      ]
+      self.assertLen(proxies, 2)
+      for idx, proxy in enumerate(proxies):
+        it._iterators_in_use[idx] = proxy
+
+      # In DISABLED mode, repeated `next()` calls must not reinitialize proxy
+      # child stats even though `_stats` is stored on `_inner`, not the proxy.
+      for _ in range(4):
+        next(it)
+      for proxy in proxies:
+        self.assertEqual(proxy.init_calls, 0)
+
+      # After switching to STAGE_TIMING, each proxy should be initialized once
+      # and retain its accumulated stats across subsequent `next()` calls.
+      it._initialize_stats(base.ExecutionTrackingMode.STAGE_TIMING)
+      for proxy in proxies:
+        self.assertEqual(proxy.init_calls, 1)
+      stats_after_toggle = [proxy._stats for proxy in proxies]
+      for _ in range(6):
+        next(it)
+      for proxy, expected_stats in zip(proxies, stats_after_toggle):
+        self.assertEqual(proxy.init_calls, 1)
+        self.assertIs(proxy._stats, expected_stats)
+    finally:
+      it.close()
 
   def test_get_next_index(self):
     ds = dataset.MapDataset.range(10).to_iter_dataset()

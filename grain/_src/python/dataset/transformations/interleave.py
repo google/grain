@@ -17,6 +17,7 @@ import collections
 from collections.abc import Sequence
 import copy
 import functools
+import threading
 from typing import Any, TypeVar, cast
 import weakref
 
@@ -49,30 +50,32 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
     self._num_make_iter_threads = num_make_iter_threads
     self._make_iter_buffer_size = make_iter_buffer_size
     self._iter_buffer_size = iter_buffer_size
-    self._prefetch_ds_iter = (  # pyrefly: ignore[invalid-type-var]
-        dataset.MapDataset.source(datasets)
-        .map(
-            functools.partial(
-                _add_prefetch_and_make_iterator,
-                # We use weakref to avoid a circular reference. The
-                # InterleaveDatasetIterator holds a reference to the
-                # prefetch iterator in `self._prefetch_ds_iter`.
-                # The call to `_add_prefetch_and_make_iterator` (and the
-                # partial object) would hold a reference to the
-                # InterleaveDatasetIterator. This would prolong its lifetime
-                # leading to increased resource usage.
-                interleave_iterator=weakref.ref(self),
-                start_prefetch=True,
-            )
+    source_ds = dataset.MapDataset.source(datasets)
+    map_ds = source_ds.map(
+        functools.partial(
+            _add_prefetch_and_make_iterator,
+            # We use weakref to avoid a circular reference. The
+            # InterleaveDatasetIterator holds a reference to the
+            # prefetch iterator in `self._prefetch_ds_iter`.
+            # The call to `_add_prefetch_and_make_iterator` (and the
+            # partial object) would hold a reference to the
+            # InterleaveDatasetIterator. This would prolong its lifetime
+            # leading to increased resource usage.
+            interleave_iterator=weakref.ref(self),
+            start_prefetch=True,
         )
-        .to_iter_dataset(
-            grain_options.ReadOptions(
-                num_threads=self._num_make_iter_threads,
-                prefetch_buffer_size=self._make_iter_buffer_size,
-            )
-        )
-        .__iter__()
     )
+    self._prefetch_ds_iter = map_ds.to_iter_dataset(  # pyrefly: ignore[invalid-type-var]
+        grain_options.ReadOptions(
+            num_threads=self._num_make_iter_threads,
+            prefetch_buffer_size=self._make_iter_buffer_size,
+        )
+    ).__iter__()
+    # `_prefetch_ds_iter` is an internal helper for asynchronously creating
+    # child iterators; keep it and its map parents out of the stats registry.
+    source_ds._stats = stats._NULL_STATS  # pylint: disable=protected-access
+    map_ds._stats = stats._NULL_STATS  # pylint: disable=protected-access
+    self._prefetch_ds_iter._stats = stats._NULL_STATS  # pylint: disable=protected-access
     self._cycle_length: int = min(cycle_length, len(datasets))
     self._next_index_in_cycle: int = 0
     self._next_index_in_datasets: int = 0
@@ -84,6 +87,7 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
         None
     ] * self._cycle_length
     self._started = False
+    self._stats_lock = threading.RLock()
     self._parent_stats: list[stats.Stats | None] = [None] * self._cycle_length
     self._keep_iterators_after_stop_iteration = False
     self._exhausted_iterators: list[
@@ -108,28 +112,17 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
     _ = self._stats  # eagerly initialize stats
     while True:
       if iterator_to_use := self._iterators_in_use[self._next_index_in_cycle]:
+        with timer:
+          self._attach_child_stats(self._next_index_in_cycle, iterator_to_use)
         try:
           result = iterator_to_use.__next__()
-          # Get the stats object of the iterator that is being used.
-          # pylint: disable=protected-access
-          with self._stats.record_self_time(offset_ns=timer.value()):
-            if (
-                self._parent_stats[self._next_index_in_cycle] is None
-                or self._parent_stats[self._next_index_in_cycle]
-                is not iterator_to_use._stats
-            ):
-              self._parent_stats[self._next_index_in_cycle] = (
-                  iterator_to_use._stats
-              )
-              self._stats._parents = [
-                  p for p in self._parent_stats if p is not None
-              ]
-            # pylint: enable=protected-access
+          interleave_stats = self._stats
+          with interleave_stats.record_self_time(offset_ns=timer.value()):
             self._next_index_in_cycle = (
                 self._next_index_in_cycle + 1
             ) % self._cycle_length
-            result = self._stats.record_bytes_produced(result)
-            return self._stats.record_output_spec(result)
+            result = interleave_stats.record_bytes_produced(result)
+            return interleave_stats.record_output_spec(result)
         except StopIteration:
           with timer:
             self._exhausted_iterator_state[self._next_index_in_cycle] = (
@@ -140,30 +133,30 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
                   self._iterators_in_use_indices[self._next_index_in_cycle],
                   iterator_to_use,
               )
-            self._iterators_in_use[self._next_index_in_cycle] = None
+            with self._stats_lock:
+              self._iterators_in_use[self._next_index_in_cycle] = None
             self._next_index_in_cycle = (
                 self._next_index_in_cycle + 1
             ) % self._cycle_length
             continue
       with timer:
         if self._next_index_in_datasets < len(self._datasets):
-          self._iterators_in_use[self._next_index_in_cycle] = next(
-              self._prefetch_ds_iter
-          )
-          self._exhausted_iterator_state[self._next_index_in_cycle] = None
-          self._iterators_in_use_indices[self._next_index_in_cycle] = (
-              self._next_index_in_datasets
-          )
+          new_iter = next(self._prefetch_ds_iter)
           # For elastic iterators, we might have a future state saved for this
           # dataset iterator from which to resume from.
-          if (
-              self._next_index_in_datasets in self._future_states
-              and self._iterators_in_use[self._next_index_in_cycle]
-          ):
+          if self._next_index_in_datasets in self._future_states and new_iter:
             future_state = self._future_states.pop(self._next_index_in_datasets)
-            self._iterators_in_use[self._next_index_in_cycle].set_state(  # pyrefly: ignore[missing-attribute]
-                future_state
+            new_iter.set_state(future_state)  # pyrefly: ignore[missing-attribute]
+          with self._stats_lock:
+            self._iterators_in_use[self._next_index_in_cycle] = new_iter
+            self._exhausted_iterator_state[self._next_index_in_cycle] = None
+            self._iterators_in_use_indices[self._next_index_in_cycle] = (
+                self._next_index_in_datasets
             )
+            if new_iter is not None:
+              # Attach child stats immediately so the child iterator is removed
+              # from the root pipeline registry before its first `__next__`.
+              self._attach_child_stats(self._next_index_in_cycle, new_iter)
           self._next_index_in_datasets += 1
         elif not any(self._iterators_in_use):
           raise StopIteration
@@ -395,39 +388,93 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
   def start_prefetch(self):
     self._started = True
     self._prefetch_ds_iter.start_prefetch()
-    for it in self._iterators_in_use:
-      if it is not None:
-        it.start_prefetch()
+    with stats._suppress_registry_registration():  # pylint: disable=protected-access
+      for it in self._iterators_in_use:
+        if it is not None:
+          it.start_prefetch()
+
+  def _sync_child_stats(
+      self, child_iterator: dataset.DatasetIterator[T]
+  ) -> stats.Stats:
+    """Ensures `child_iterator`'s stats match this interleave iterator's mode."""
+    # pylint: disable=protected-access
+    with self._stats_lock:
+      interleave_stats = self._stats
+      with stats._suppress_registry_registration():
+        child_stats = child_iterator._stats
+        if isinstance(interleave_stats, stats._ExecutionStats):
+          if not isinstance(child_stats, stats._ExecutionStats):
+            return child_iterator._initialize_stats(
+                base.ExecutionTrackingMode.STAGE_TIMING
+            )
+        elif (
+            isinstance(interleave_stats, stats._DefaultStats)
+            and not isinstance(interleave_stats, stats._NullStats)
+            and isinstance(child_stats, stats._ExecutionStats)
+        ):
+          return child_iterator._initialize_stats(
+              base.ExecutionTrackingMode.DISABLED
+          )
+        return child_stats
+    # pylint: enable=protected-access
+
+  def _attach_child_stats(
+      self, slot_index: int, child_iterator: dataset.DatasetIterator[T]
+  ) -> None:
+    """Syncs and attaches `child_iterator`'s stats to `self._stats`."""
+    # pylint: disable=protected-access
+    with self._stats_lock:
+      interleave_stats = self._stats
+      if isinstance(interleave_stats, stats._NullStats):
+        return
+      child_stats = self._sync_child_stats(child_iterator)
+      if self._parent_stats[slot_index] is not child_stats:
+        self._parent_stats[slot_index] = child_stats
+        interleave_stats._set_parents(
+            [p for p in self._parent_stats if p is not None]
+        )
+    # pylint: enable=protected-access
 
   def _initialize_stats(
       self, execution_tracking_mode: base.ExecutionTrackingMode
   ) -> stats.Stats:
-    # We pass an empty list of parents to `stats.make_stats` below. The
-    # parents of InterleaveDatasetIterator are the iterators of the
-    # datasets being interleaved. These are dynamically created and tracked
-    # in `self._iterators_in_use`. When an iterator produces an element in
-    # `__next__`, its Stats object is added to `self._stats._parents`.
-    config = stats.StatsConfig(
-        name=str(self),
-        transform_mutates_spec=self._MUTATES_ELEMENT_SPEC,
-        iter_weakref=stats.HashableWeakRef(self),
-        node_type=stats.NodeType.INTERLEAVE,
-    )
-    # If the stats object has already been initialized, copy the queues from
-    # the original stats object to the new stats object.
-    output_spec = None
-    if "_stats" in self.__dict__:
-      config.stats_out_queue = self._stats._config.stats_out_queue  # pylint: disable=protected-access
-      config.stats_in_queues = self._stats._config.stats_in_queues  # pylint: disable=protected-access
-      # output spec is constructed while iterating through the dataset.
-      output_spec = self._stats.output_spec
-    self._stats = stats.make_stats(
-        config,
-        [],
-        execution_tracking_mode=execution_tracking_mode,
-    )
-    self._stats._self_output_spec = output_spec  # pylint: disable=protected-access
-    return self._stats
+    with self._stats_lock:
+      if stats.stats_are_permanently_disabled():
+        self._stats = stats._NULL_STATS  # pylint: disable=protected-access
+        return self._stats
+      self._ctx.dataset_options = base.DatasetOptions(
+          execution_tracking_mode=execution_tracking_mode
+      ).merge(self._ctx.dataset_options)
+      with stats._suppress_registry_registration():  # pylint: disable=protected-access
+        for idx, it in enumerate(list(self._iterators_in_use)):
+          if it is not None:
+            self._parent_stats[idx] = it._initialize_stats(  # pylint: disable=protected-access
+                execution_tracking_mode
+            )
+          else:
+            self._parent_stats[idx] = None
+      parent_stats = [p for p in self._parent_stats if p is not None]
+      config = stats.StatsConfig(
+          name=str(self),
+          transform_mutates_spec=self._MUTATES_ELEMENT_SPEC,
+          iter_weakref=stats.HashableWeakRef(self),
+          node_type=stats.NodeType.INTERLEAVE,
+      )
+      # If the stats object has already been initialized, copy the queues from
+      # the original stats object to the new stats object.
+      output_spec = None
+      if "_stats" in self.__dict__:
+        config.stats_out_queue = self._stats._config.stats_out_queue  # pylint: disable=protected-access
+        config.stats_in_queues = self._stats._config.stats_in_queues  # pylint: disable=protected-access
+        # output spec is constructed while iterating through the dataset.
+        output_spec = self._stats.output_spec
+      self._stats = stats.make_stats(
+          config,
+          parent_stats,
+          execution_tracking_mode=execution_tracking_mode,
+      )
+      self._stats._self_output_spec = output_spec  # pylint: disable=protected-access
+      return self._stats
 
   def __str__(self) -> str:
     return (
@@ -490,16 +537,23 @@ def _add_prefetch_and_make_iterator(
     iter_dataset = prefetch.ThreadPrefetchIterDataset(
         ds, prefetch_buffer_size=iter_buffer_size
     )
-  iterator = iter_dataset.__iter__()
+  # Child iterators created for interleaving are owned by the parent
+  # InterleaveDatasetIterator, not independent root pipelines. Suppress output
+  # registry insertion while constructing and starting prefetch so queued
+  # children never appear transiently in `_iter_weakref_registry`.
+  with stats._suppress_registry_registration():
+    iterator = iter_dataset.__iter__()
 
-  # Propagate options applied after InterleaveIterDataset to the iterators that
-  # are being interleaved.
-  iterator._ctx.dataset_options = ctx.dataset_options.merge(iterator._ctx.dataset_options)  # pylint: disable=protected-access
+    # Propagate options applied after InterleaveIterDataset to the iterators
+    # that are being interleaved.
+    iterator._ctx.dataset_options = ctx.dataset_options.merge(  # pylint: disable=protected-access
+        iterator._ctx.dataset_options  # pylint: disable=protected-access
+    )
 
-  if start_prefetch:
-    iterator.start_prefetch()
-  if starting_state is not None:
-    iterator.set_state(starting_state)
+    if start_prefetch:
+      iterator.start_prefetch()
+    if starting_state is not None:
+      iterator.set_state(starting_state)
   # pylint: enable=protected-access
   return iterator
 
