@@ -671,5 +671,50 @@ class _InterleaveIterDatasetTestBase(parameterized.TestCase):
       )
 
 
+class InterleaveExhaustedStateCheckpointTest(absltest.TestCase):
+
+  def _make_dataset(self):
+    ds1 = dataset.MapDataset.source([1, 2]).to_iter_dataset()
+    ds2 = dataset.MapDataset.source([3, 4]).to_iter_dataset()
+    return interleave.InterleaveIterDataset([ds1, ds2], cycle_length=2)
+
+  def test_checkpoint_after_repeat_epoch_exhaustion(self):
+    ds = repeat.RepeatIterDataset(self._make_dataset(), num_epochs=2)
+    ds_iter = ds.__iter__()
+    self.addCleanup(ds_iter.close)
+    self.assertEqual([next(ds_iter) for _ in range(5)], [1, 3, 2, 4, 1])
+    restored_iter = ds.__iter__()
+    self.addCleanup(restored_iter.close)
+    restored_iter.set_state(ds_iter.get_state())
+    self.assertEqual(list(restored_iter), [3, 2, 4])
+
+  def test_checkpoint_after_rollback_from_exhausted_state(self):
+    ds = self._make_dataset()
+    ds_iter = ds.__iter__()
+    self.addCleanup(ds_iter.close)
+    self.assertEqual(next(ds_iter), 1)
+    earlier_state = ds_iter.get_state()
+    self.assertEqual(list(ds_iter), [3, 2, 4])
+    ds_iter.set_state(earlier_state)
+    recheckpoint_state = ds_iter.get_state()
+    self.assertEqual(recheckpoint_state["exhausted"], [0, 0])
+    restored_iter = ds.__iter__()
+    self.addCleanup(restored_iter.close)
+    restored_iter.set_state(recheckpoint_state)
+    self.assertEqual(list(restored_iter), [3, 2, 4])
+
+  def test_set_state_with_none_iterator_state_clears_exhausted(self):
+    ds_iter = self._make_dataset().__iter__()
+    self.addCleanup(ds_iter.close)
+    initial_state = ds_iter.get_state()
+    self.assertEqual(list(ds_iter), [1, 3, 2, 4])
+    ds_iter.set_state(
+        initial_state
+        | {"next_index_in_datasets": 0, "iterators_in_use_states": [None, None]}
+    )
+    self.assertEqual(ds_iter.get_state()["exhausted"], [0, 0])
+    self.assertEqual(list(ds_iter), [1, 3, 2, 4])
+
+
 if __name__ == "__main__":
   absltest.main()
