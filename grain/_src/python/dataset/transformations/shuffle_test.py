@@ -214,6 +214,51 @@ class WindowShuffleMapDatasetTest(absltest.TestCase):
     for i in range(0, 400, 10):
       self.assertBetween(elements[i], i, i + (window_size - 1))
 
+  def test_partial_last_window(self):
+    # When the parent length is not a multiple of `window_size`, the final
+    # window of each epoch is shorter. Shuffling it with
+    # `max_index=window_size - 1` mapped indices past the end of the epoch,
+    # which wrapped into earlier windows and dropped/duplicated elements.
+    for parent_length, window_size, seed in (
+        (12, 5, 42),
+        (13, 5, 42),
+        (7, 4, 7),
+        (20, 6, 1),
+    ):
+      with self.subTest(
+          parent_length=parent_length, window_size=window_size, seed=seed
+      ):
+        parent = list(range(parent_length))
+        ds = shuffle.WindowShuffleMapDataset(
+            dataset.MapDataset.range(parent_length),
+            window_size=window_size,
+            seed=seed,
+        )
+        shuffled = [ds[i] for i in range(parent_length)]
+        self.assertCountEqual(shuffled, parent)
+        for start in range(0, parent_length, window_size):
+          self.assertCountEqual(
+              shuffled[start : start + window_size],
+              parent[start : start + window_size],
+          )
+
+  def test_partial_last_window_matches_iter_dataset(self):
+    # With `reverse=False`, `WindowShuffleIterDataset` is documented to
+    # produce the same sequence as `WindowShuffleMapDataset`.
+    parent_length, window_size, seed = 12, 5, 42
+    map_ds = shuffle.WindowShuffleMapDataset(
+        dataset.MapDataset.range(parent_length),
+        window_size=window_size,
+        seed=seed,
+    )
+    iter_ds = shuffle.WindowShuffleIterDataset(
+        dataset.MapDataset.range(parent_length).to_iter_dataset(),
+        window_size=window_size,
+        seed=seed,
+        reverse=False,
+    )
+    self.assertEqual(list(map_ds), list(iter_ds))
+
   def test_example_docstring(self):
     window_size = 3
     parent_ds = dataset.MapDataset.range(12)

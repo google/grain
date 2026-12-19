@@ -141,15 +141,30 @@ class WindowShuffleMapDataset(dataset.MapDataset[T]):
 
   def _shuffled_index(self, index: int) -> int:
     index = int(index)
-    window_index, index_in_window = divmod(index, self._window_size)
-    seed = self._seed + window_index
+    parent_length = len(self._parent)
+    if parent_length == 0:
+      # Empty parent: let the parent raise the out-of-range error as before.
+      return index
+    # Windows are aligned within each epoch. When the parent length is not a
+    # multiple of `window_size`, the last window of each epoch is shorter.
+    # Permuting it with `max_index=self._window_size - 1` can map an index
+    # past the end of the epoch, which the parent then wraps into an earlier
+    # window, dropping and duplicating elements. Use the actual window length.
+    epoch, index_in_epoch = divmod(index, parent_length)
+    num_windows = -(-parent_length // self._window_size)
+    window_index, index_in_window = divmod(index_in_epoch, self._window_size)
+    window_start = window_index * self._window_size
+    window_length = min(self._window_size, parent_length - window_start)
+    # For epoch-aligned windows (and all windows when parent_length is a
+    # multiple of `window_size`) this seed is identical to the old one.
+    seed = self._seed + epoch * num_windows + window_index
     shuffled_index_in_window = index_shuffle.index_shuffle(
         index_in_window,
-        max_index=self._window_size - 1,
+        max_index=window_length - 1,
         seed=seed,
         rounds=4,
     )
-    return shuffled_index_in_window + window_index * self._window_size
+    return shuffled_index_in_window + window_start + epoch * parent_length
 
   def __getitem__(self, index):
     if isinstance(index, slice):
