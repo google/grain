@@ -124,6 +124,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
     after a dataset was added to or removed from the mixture. Datasets are now
     matched by name, as when the shard count is unchanged: an added dataset
     starts from its beginning and the state of a removed one is ignored.
+  * Fixed `RebatchIterDataset` returning an extra empty batch instead of
+    stopping when an iterator state taken after the last element is restored
+    and the last parent batch ended exactly at the end of a rebatched batch.
 
 ## Grain 0.2.19 (November 13, 2026)
 
