@@ -15,6 +15,7 @@
 
 import gc
 import pathlib
+import sys
 import sysconfig
 import traceback
 from typing import Callable
@@ -320,7 +321,17 @@ class TracebackUtilTest(parameterized.TestCase):
     marker_ref, code_refs = _call_reconstruct()
     self.assertIsNone(marker_ref())
     # Free-threaded builds defer refcounting of code objects to the GC.
-    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+    # Tracing and sys.monitoring coverage retain executed CodeType objects.
+    has_monitoring_coverage = (
+        hasattr(sys, "monitoring")
+        and hasattr(sys.monitoring, "COVERAGE_ID")
+        and sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is not None
+    )
+    if (
+        not sysconfig.get_config_var("Py_GIL_DISABLED")
+        and sys.gettrace() is None
+        and not has_monitoring_coverage
+    ):
       self.assertEqual([r() for r in code_refs], [None] * len(code_refs))
 
 
