@@ -1293,5 +1293,44 @@ class MultithreadPrefetchTest(parameterized.TestCase):
     self.assertEqual(list(prefetched_ds2), [0, 3, 1, 4, 2, 5])
 
 
+class PrefetchReadyCountTest(absltest.TestCase):
+
+  def test_records_consecutive_ready_elements(self):
+    ds = dataset.MapDataset.range(6).to_iter_dataset(
+        options.ReadOptions(num_threads=1, prefetch_buffer_size=4)
+    )
+    it = ds.__iter__()
+    release = threading.Event()
+    it._map_parent = dataset.MapDataset.range(6).map(
+        lambda x: x if x != 2 else (release.wait(), x)[1]
+    )
+    with mock.patch.object(prefetch, '_prefetch_ready_elements') as metric:
+      it.start_prefetch()
+      futures.wait(list(it._buffer)[:2])
+      self.assertEqual([next(it), next(it)], [0, 1])
+      release.set()
+      futures.wait(it._buffer)
+      self.assertEqual(next(it), 2)
+      it.set_state({'next_index': 5})
+      self.assertEqual(next(it), 5)
+    counts = [call.args[0] for call in metric.Record.call_args_list]
+    self.assertEqual(counts[:3], [2, 1, 4])
+    self.assertLessEqual(counts[3], 1)
+
+  def test_checks_each_future_a_constant_number_of_times(self):
+    num_elements = 400
+    ds = dataset.MapDataset.range(num_elements).to_iter_dataset(
+        options.ReadOptions(num_threads=4, prefetch_buffer_size=200)
+    )
+    it = ds.__iter__()
+    it.start_prefetch()
+    futures.wait(it._buffer)
+    with mock.patch.object(
+        futures.Future, 'done', autospec=True, side_effect=futures.Future.done
+    ) as done:
+      self.assertLen(list(it), num_elements)
+    self.assertLessEqual(done.call_count, 3 * num_elements)
+
+
 if __name__ == '__main__':
   absltest.main()
