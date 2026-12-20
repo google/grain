@@ -74,6 +74,8 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 * Deprecations:
 
 * Bug fixes:
+  * Fixes `to_iter_dataset()` rescanning the whole prefetch buffer for every
+    element to record the ready element count, a slowdown since v0.2.18.
   * Fixed `ElasticIterator.close()` not closing the underlying iterator because
     it checked for `"_base_iterator"` instead of the cached property
     `"base_iterator"`.
