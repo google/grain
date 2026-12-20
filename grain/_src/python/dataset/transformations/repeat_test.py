@@ -210,10 +210,30 @@ class RepeatIterDatasetTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       repeat.RepeatIterDataset(ds, num_epochs=-1)
 
-  def test_repeat_empty_dataset_is_empty(self):
+  @parameterized.parameters(1, 2, None)
+  def test_repeat_empty_dataset_is_empty(self, num_epochs):
     ds = EmptyMapDataset().to_iter_dataset()
-    ds = repeat.RepeatIterDataset(ds, num_epochs=2)
+    ds = repeat.RepeatIterDataset(ds, num_epochs=num_epochs)
+    it = iter(ds)
+    self.assertEmpty(list(it))
+    with self.assertRaises(StopIteration):
+      next(it)
+
+  def test_repeat_filtered_empty_dataset_infinite_epochs_is_empty(self):
+    ds = dataset.MapDataset.range(5).to_iter_dataset().filter(lambda _: False)
+    ds = repeat.RepeatIterDataset(ds, num_epochs=None)
     self.assertEmpty(list(ds))
+
+  def test_checkpointing_at_epoch_boundary_infinite_epochs(self):
+    ds = dataset.MapDataset.range(3).to_iter_dataset()
+    ds = repeat.RepeatIterDataset(ds, num_epochs=None)
+    it = iter(ds)
+    self.assertEqual([next(it) for _ in range(3)], [0, 1, 2])
+    state = it.get_state()
+
+    restored_it = iter(ds)
+    restored_it.set_state(state)
+    self.assertEqual([next(restored_it) for _ in range(4)], [0, 1, 2, 0])
 
   @parameterized.parameters(1, 2, 5)
   def test_checkpointing(self, num_epochs):
