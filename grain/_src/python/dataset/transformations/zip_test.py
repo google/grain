@@ -258,6 +258,16 @@ class ZipIterDatasetTest(parameterized.TestCase):
       self.assertEqual(spec.dtype, np.int64)
       self.assertEqual(spec.shape, ())
 
+  def test_set_slice_sequential(self):
+    zipped_ds = zip_ds.ZipIterDataset([
+        dataset.MapDataset.range(6).to_iter_dataset(),
+        dataset.MapDataset.range(10, 16).to_iter_dataset(),
+    ])
+
+    zipped_ds.set_slice(slice(1, None, 2), sequential_slice=True)
+
+    self.assertEqual(list(zipped_ds), [(3, 13), (4, 14), (5, 15)])
+
   def test_set_slice(self):
     ds1 = [
         dataset.MapDataset.range(i, 10, 4).to_iter_dataset() for i in range(4)
