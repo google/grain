@@ -129,6 +129,7 @@ class _RepeatDatasetIterator(dataset.DatasetIterator[T]):
     if self._parent_starting_state is None:
       self._parent_starting_state = self._parent.get_state()
       self._ensure_keep_alive_flags()
+    restarted_from_beginning = False
     while True:
       try:
         elem = next(self._parent)
@@ -136,11 +137,13 @@ class _RepeatDatasetIterator(dataset.DatasetIterator[T]):
           return self._stats.record_output_spec(elem)
       except StopIteration as exc:
         with timer:
+          if restarted_from_beginning:
+            raise StopIteration from exc
           self._epoch += 1
           if self._num_epochs is not None and self._epoch == self._num_epochs:
             raise StopIteration from exc
-          else:
-            self._parent.set_state(self._parent_starting_state)
+          self._parent.set_state(self._parent_starting_state)
+          restarted_from_beginning = True
 
   def get_state(self):
     return {"parent": self._parent.get_state(), "epoch": self._epoch}
