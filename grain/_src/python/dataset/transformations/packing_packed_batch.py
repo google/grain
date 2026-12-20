@@ -423,21 +423,13 @@ class BestFitPackedBatch(PackedBatch[_T]):
     free_cells_matrix = np.stack(self._flat_first_free_cell_per_row, axis=0)
     new_free_cells = free_cells_matrix + element_lengths[:, np.newaxis]
 
+    features_fit = new_free_cells <= self._capacities[:, np.newaxis]
     if self._max_sequences_per_bin is not None:
-      # Invalidate bins that have reached the max sequence limit. Adding the
-      # capacity ensures they fail the subsequent length check.
-      max_sequence_mask = np.where(
-          self._num_examples_per_row < self._max_sequences_per_bin, 0, 1
-      )
-      new_free_cells = (
-          new_free_cells + max_sequence_mask * self._capacities[:, np.newaxis]
-      )
-    fittable_mask = np.all(
-        new_free_cells <= self._capacities[:, np.newaxis], axis=0
-    )
+      # Empty sequences still count toward the per-bin limit.
+      features_fit &= self._num_examples_per_row < self._max_sequences_per_bin
+    fittable_mask = np.all(features_fit, axis=0)
 
     if not np.any(fittable_mask):
-      features_fit = new_free_cells <= self._capacities[:, np.newaxis]
       fail_counts = np.sum(~features_fit, axis=1)
       order = np.argsort(-fail_counts)
       failing_components = [
