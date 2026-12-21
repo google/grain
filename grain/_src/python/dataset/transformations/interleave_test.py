@@ -671,11 +671,11 @@ class _InterleaveIterDatasetTestBase(parameterized.TestCase):
       )
 
 
-class InterleaveExhaustedStateCheckpointTest(absltest.TestCase):
+class InterleaveExhaustedStateCheckpointTest(parameterized.TestCase):
 
-  def _make_dataset(self):
-    ds1 = dataset.MapDataset.source([1, 2]).to_iter_dataset()
-    ds2 = dataset.MapDataset.source([3, 4]).to_iter_dataset()
+  def _make_dataset(self, first=(1, 2), second=(3, 4)):
+    ds1 = dataset.MapDataset.source(first).to_iter_dataset()
+    ds2 = dataset.MapDataset.source(second).to_iter_dataset()
     return interleave.InterleaveIterDataset([ds1, ds2], cycle_length=2)
 
   def test_checkpoint_after_repeat_epoch_exhaustion(self):
@@ -688,20 +688,38 @@ class InterleaveExhaustedStateCheckpointTest(absltest.TestCase):
     restored_iter.set_state(ds_iter.get_state())
     self.assertEqual(list(restored_iter), [3, 2, 4])
 
-  def test_checkpoint_after_rollback_from_exhausted_state(self):
-    ds = self._make_dataset()
+  @parameterized.product(
+      case=[
+          ((1, 2), (3, 4), [1], [0, 0], [3, 2, 4]),
+          ((1,), (2, 3, 4, 5), [1, 2, 3, 4], [1, 0], [5]),
+          ((1, 2, 3, 4), (5,), [1, 5, 2, 3], [0, 1], [4]),
+      ],
+      keep_iterators=[False, True],
+  )
+  def test_checkpoint_after_rollback_from_exhausted_state(
+      self, case, keep_iterators
+  ):
+    first, second, expected_prefix, expected_exhausted, expected_remaining = (
+        case
+    )
+    ds = self._make_dataset(first, second)
     ds_iter = ds.__iter__()
     self.addCleanup(ds_iter.close)
-    self.assertEqual(next(ds_iter), 1)
+    assert isinstance(ds_iter, interleave.InterleaveDatasetIterator)
+    ds_iter.set_keep_iterators_after_stop_iteration(keep_iterators)
+    self.assertEqual(
+        [next(ds_iter) for _ in range(len(expected_prefix))], expected_prefix
+    )
     earlier_state = ds_iter.get_state()
-    self.assertEqual(list(ds_iter), [3, 2, 4])
+    self.assertEqual(earlier_state["exhausted"], expected_exhausted)
+    self.assertEqual(list(ds_iter), expected_remaining)
     ds_iter.set_state(earlier_state)
     recheckpoint_state = ds_iter.get_state()
-    self.assertEqual(recheckpoint_state["exhausted"], [0, 0])
+    self.assertEqual(recheckpoint_state["exhausted"], expected_exhausted)
     restored_iter = ds.__iter__()
     self.addCleanup(restored_iter.close)
     restored_iter.set_state(recheckpoint_state)
-    self.assertEqual(list(restored_iter), [3, 2, 4])
+    self.assertEqual(list(restored_iter), expected_remaining)
 
   def test_set_state_with_none_iterator_state_clears_exhausted(self):
     ds_iter = self._make_dataset().__iter__()
