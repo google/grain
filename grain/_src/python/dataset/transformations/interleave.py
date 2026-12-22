@@ -323,8 +323,12 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
         count += 1
       elif s:
         future_states[indx] = s
+    # Resume prefetching at the first active shard outside the cycle. Starting
+    # just after the last assigned shard can replay exhausted shards.
     next_index_in_datasets = (
-        max(iterators_in_use_indices) + 1 if iterators_in_use_indices else 0
+        len(shard_states)
+        if count == len(active_states)
+        else active_states[count][0]
     )
 
     # This is the case where the cycle length is greater than the number of
