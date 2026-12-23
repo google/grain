@@ -15,6 +15,9 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
   * `FirstFitPackIterDataset` and `BestFitPackIterDataset` accept
     array-likes, such as `torch.Tensor`s, and pack them into NumPy
     buffers, instead of failing with a bare `AssertionError`.
+  * Added `densification_tries` to `FirstFitPackIterDataset`,
+    `BestFitPackIterDataset`, and C++ `PackIterator` to support first-fit
+    decreasing repacking when an element does not fit in the current batch.
   * Added the experimental `grain.experimental.torch` module for PyTorch
     pipelines:
     - `TorchRandomMapWithKey`, a `RandomMapWithKey` that passes a
