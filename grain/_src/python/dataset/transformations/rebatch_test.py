@@ -406,6 +406,73 @@ class RebatchIterDatasetTest(parameterized.TestCase):
     with self.assertRaises(StopIteration):
       next(ds_iter)
 
+  @parameterized.product(
+      rebatch_size=(1, 2, 3, 4, 5),
+      drop_remainder=(False, True),
+  )
+  def test_rebatch_preserves_mapping_keys(
+      self, rebatch_size, drop_remainder
+  ):
+    source = [
+        {
+            "tokens": np.array([0, 1]),
+            "metadata": {
+                "labels": np.array([100, 101]),
+                "mask": np.array([True, False]),
+            },
+        },
+        {
+            "metadata": {
+                "mask": np.array([False, True]),
+                "labels": np.array([102, 103]),
+            },
+            "tokens": np.array([2, 3]),
+        },
+        {
+            "tokens": np.array([4]),
+            "metadata": {
+                "mask": np.array([True]),
+                "labels": np.array([104]),
+            },
+        },
+    ]
+    ds = rebatch.RebatchIterDataset(
+        dataset.MapDataset.source(source).to_iter_dataset(),
+        batch_size=rebatch_size,
+        drop_remainder=drop_remainder,
+    )
+    n = 5 - (5 % rebatch_size) if drop_remainder else 5
+    expected = [
+        {
+            "tokens": np.arange(i, min(i + rebatch_size, n)),
+            "metadata": {
+                "labels": 100 + np.arange(i, min(i + rebatch_size, n)),
+                "mask": np.array([True, False, False, True, True])[
+                    i : min(i + rebatch_size, n)
+                ],
+            },
+        }
+        for i in range(0, n, rebatch_size)
+    ]
+    self._assert_trees_equal(list(ds), expected)
+
+  @parameterized.parameters("missing", "extra", "renamed")
+  def test_rebatch_rejects_different_keys(self, change):
+    first = {"tokens": np.array([0]), "labels": np.array([1])}
+    second = dict(first)
+    if change == "missing":
+      del second["labels"]
+    elif change == "extra":
+      second["mask"] = np.array([True])
+    else:
+      second["target"] = second.pop("labels")
+    ds = rebatch.RebatchIterDataset(
+        dataset.MapDataset.source([first, second]).to_iter_dataset(),
+        batch_size=2,
+    )
+    with self.assertRaisesRegex(ValueError, "same tree leaves"):
+      next(iter(ds))
+
   def test_negative_batch_size(self):
     with self.assertRaises(ValueError):
       self._get_test_dataset_ten_elements(batch_size=2, rebatch_size=-1)
