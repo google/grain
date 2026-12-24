@@ -268,6 +268,21 @@ class ZipIterDatasetTest(parameterized.TestCase):
 
     self.assertEqual(list(zipped_ds), [(3, 13), (4, 14), (5, 15)])
 
+  def test_set_slice_sequential_non_strict_keeps_pairs(self):
+    actual = []
+    for i in range(2):
+      zipped_ds = zip_ds.ZipIterDataset(
+          [
+              dataset.MapDataset.range(6).to_iter_dataset(),
+              dataset.MapDataset.range(10, 18).to_iter_dataset(),
+          ],
+          strict=False,
+      )
+      zipped_ds.set_slice(slice(i, None, 2), sequential_slice=True)
+      actual.extend(zipped_ds)
+
+    self.assertEqual(sorted(actual), list(zip(range(6), range(10, 18))))
+
   def test_set_slice(self):
     ds1 = [
         dataset.MapDataset.range(i, 10, 4).to_iter_dataset() for i in range(4)

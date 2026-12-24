@@ -147,6 +147,10 @@ class ZipIterDataset(dataset.IterDataset[T]):
     return _ZipDatasetIterator(self._parents, strict=self._strict)  # pyrefly: ignore[bad-argument-type]
 
   def set_slice(self, sl: slice, sequential_slice: bool = False) -> None:
+    # Sequential slices start at an offset that depends on the parent's length,
+    # so parents of different lengths would no longer line up. Only strict zip
+    # requires equal lengths.
+    sequential_slice = sequential_slice and self._strict
     for parent in self._parents:
       dataset.set_slice(parent, sl, sequential_slice)  # pyrefly: ignore[bad-argument-type]
 
