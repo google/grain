@@ -18,6 +18,7 @@ from __future__ import annotations
 import bisect
 import collections
 from collections.abc import Sequence
+import numbers
 import sys
 from typing import Any, Mapping, TypeVar
 
@@ -410,8 +411,13 @@ class MixedIterDataset(dataset.IterDataset[T]):
 def _float_to_int_proportions(
     values: Sequence[float], scale_min_to: int = 100
 ) -> Sequence[int]:
-  """Scales at values by `scale_min_to/min(proportions)` and cast to int."""
-  scale_factor = scale_min_to / min(values)
+  """Scales the smallest proportion to scale_min_to and truncates to ints."""
+  minimum = min(values)
+  if minimum > 0 and all(isinstance(p, numbers.Integral) for p in values):
+    # A rounded scale factor can truncate 97 * (100 / 97) to 99. Convert
+    # fixed-width integers before multiplying to avoid overflow.
+    return [int(p) * scale_min_to // int(minimum) for p in values]
+  scale_factor = scale_min_to / minimum
   return [int(p * scale_factor) for p in values]
 
 
