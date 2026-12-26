@@ -74,6 +74,13 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 * Deprecations:
 
 * Bug fixes:
+  * `MapDataset.mix` now normalizes positive integer weights exactly before
+    truncating them. For weights affected by the old rounding (such as
+    `(97, 194)`), sample order and epoch length can change. Checkpoints from
+    `MapDataset.mix(...).to_iter_dataset()` save an index, so restoring one
+    mid-epoch across the upgrade can repeat or skip samples. Finish that epoch
+    on the version that wrote the checkpoint or restart the epoch on the
+    new version.
   * Fixed `ElasticIterator.close()` not closing the underlying iterator because
     it checked for `"_base_iterator"` instead of the cached property
     `"base_iterator"`.
