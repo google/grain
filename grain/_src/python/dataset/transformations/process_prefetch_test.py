@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import traceback
 import types
@@ -1259,6 +1260,35 @@ class MultiprocessingPrefetchTest(parameterized.TestCase):
       for pid in worker_pids:
         if _is_process_running(pid):
           os.kill(pid, signal.SIGKILL)
+
+  def test_parent_watcher_stops_worker_when_logging_blocks(self):
+    # The parent has exited: its end of the pipe is closed, so the sentinel is
+    # ready. A log handler that blocks must not keep the watcher from setting
+    # `should_stop` and arming the forced exit.
+    parent_end, child_end = mp.Pipe(duplex=False)
+    child_end.close()
+    parent = mock.Mock(sentinel=parent_end, pid=12345)
+    should_stop = threading.Event()
+    release_logging = threading.Event()
+    exited = threading.Event()
+    with mock.patch.object(
+        process_prefetch.mp, 'parent_process', return_value=parent
+    ), mock.patch.object(
+        process_prefetch.logging,
+        'warning',
+        side_effect=lambda *args: release_logging.wait(),
+    ), mock.patch.object(
+        process_prefetch, '_PARENT_DEATH_EXIT_TIMEOUT_S', 0.05
+    ), mock.patch.object(
+        process_prefetch.os, '_exit', side_effect=lambda code: exited.set()
+    ):
+      try:
+        process_prefetch._stop_when_parent_exits(should_stop)
+        self.assertTrue(should_stop.wait(5))
+        self.assertTrue(exited.wait(5))
+      finally:
+        release_logging.set()
+        parent_end.close()
 
 
 if __name__ == '__main__':

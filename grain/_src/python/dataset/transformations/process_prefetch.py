@@ -256,19 +256,20 @@ def _stop_when_parent_exits(should_stop: synchronize.Event) -> None:
 
   def _watch_parent():
     connection.wait([parent.sentinel])
-    logging.warning(
-        "Grain prefetch worker process %d: parent process %s exited, stopping.",
-        os.getpid(),
-        parent.pid,
-    )
     # Start the forced exit first: if the parent died while holding the lock
-    # of `should_stop`, setting the event below would block forever.
+    # of `should_stop`, setting the event below would block forever. Log last,
+    # since a log handler can block too, for example on a full output pipe.
     threading.Thread(
         target=_exit_after_timeout,
         name="grain-parent-exit-timeout",
         daemon=True,
     ).start()
     should_stop.set()
+    logging.warning(
+        "Grain prefetch worker process %d: parent process %s exited, stopping.",
+        os.getpid(),
+        parent.pid,
+    )
 
   threading.Thread(
       target=_watch_parent, name="grain-parent-watcher", daemon=True
