@@ -1414,6 +1414,22 @@ class BaseFirstFitPackIterDatasetTest(parameterized.TestCase):
         max_sequences_per_bin=2,
     )
 
+  def test_empty_sequences_respect_max_sequences_per_bin(self):
+    # Empty sequences use no token capacity but still have per-example metadata.
+    ds = self.packer_cls(
+        source.SourceMapDataset([
+            {"tokens": np.array([], dtype=np.int32), "id": i}
+            for i in range(3)
+        ]).to_iter_dataset(),
+        length_struct={"tokens": 4},
+        meta_features=["id"],
+        num_packing_bins=2,
+        max_sequences_per_bin=1,
+        shuffle_bins=False,
+        **self.kwargs,
+    )
+    self.assertEqual([row["id"] for row in ds], [[0], [1], [2]])
+
   @parameterized.named_parameters(
       dict(
           testcase_name="Zero",
