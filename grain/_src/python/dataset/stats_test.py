@@ -16,6 +16,7 @@ import collections
 import contextlib
 import functools
 import platform
+import queue
 import re
 import sys
 import threading
@@ -540,6 +541,118 @@ class DebugModeStatsTest(absltest.TestCase):
     local_stats.report()
     self.assertEqual(local_stats._summary.bytes_consumed, 91)
     self.assertEqual(local_stats._summary.bytes_produced, 91)
+
+  @mock.patch.object(stats, "_REPORTING_PERIOD_SEC", 60)
+  def test_get_execution_summary_flushes_buffered_timings(self):
+    ds = dataset.MapDataset.range(5).map(_identity).to_iter_dataset()
+    it = ds.__iter__()
+    _ = list(it)
+    summary = dataset.get_execution_summary(it)
+    self.assertNotEmpty(summary.nodes)
+    for node in summary.nodes.values():
+      self.assertGreater(node.num_produced_elements, 0)
+      self.assertGreater(node.total_processing_time_ns, 0)
+    self.assertGreater(
+        sum(node.wait_time_ratio for node in summary.nodes.values()), 0.0
+    )
+
+  def test_mp_prefetch_stats_drains_queues_non_blocking_and_caches_workers(
+      self,
+  ):
+    def _make_worker_summary(num_elements: int, total_ns: int):
+      summary = execution_summary_pb2.ExecutionSummary()
+      summary.nodes[0].CopyFrom(
+          execution_summary_pb2.ExecutionSummary.Node(
+              id=0,
+              name="WorkerNode",
+              num_produced_elements=num_elements,
+              total_processing_time_ns=total_ns,
+              min_processing_time_ns=total_ns,
+              max_processing_time_ns=total_ns,
+              is_output=True,
+          )
+      )
+      return summary
+
+    q0: queue.Queue[execution_summary_pb2.ExecutionSummary] = queue.Queue(
+        maxsize=5
+    )
+    q1: queue.Queue[execution_summary_pb2.ExecutionSummary] = queue.Queue(
+        maxsize=5
+    )
+    mp_stats = stats._MPPrefetchExecutionStats(
+        stats.StatsConfig(
+            name="mp",
+            node_type=stats.NodeType.PREFETCH,
+            stats_in_queues=(q0, q1),  # pyrefly: ignore[bad-argument-type]
+        ),
+        [],
+    )
+    # q0 has a stale summary followed by a newer summary; q1 has one summary.
+    q0.put(_make_worker_summary(1, 100))
+    q0.put(_make_worker_summary(5, 500))
+    q1.put(_make_worker_summary(3, 300))
+
+    merged1 = mp_stats._get_merged_summary_from_workers()
+    self.assertEqual(merged1.nodes[0].num_produced_elements, 8)
+    self.assertEqual(merged1.nodes[0].total_processing_time_ns, 800)
+
+    # Empty queues must return the cached totals without blocking or
+    # double-counting.
+    merged2 = mp_stats._get_merged_summary_from_workers()
+    self.assertEqual(merged2.nodes[0].num_produced_elements, 8)
+    self.assertEqual(merged2.nodes[0].total_processing_time_ns, 800)
+
+    # Updating only worker 0 merges fresh worker 0 with cached worker 1.
+    q0.put(_make_worker_summary(10, 1000))
+    merged3 = mp_stats._get_merged_summary_from_workers()
+    self.assertEqual(merged3.nodes[0].num_produced_elements, 13)
+    self.assertEqual(merged3.nodes[0].total_processing_time_ns, 1300)
+
+  @mock.patch.object(stats, "_REPORTING_PERIOD_SEC", 0.01)
+  def test_send_stats_to_main_process_loop_replaces_oldest_when_full(self):
+    out_queue: queue.Queue[execution_summary_pb2.ExecutionSummary] = (
+        queue.Queue(maxsize=1)
+    )
+    stale = execution_summary_pb2.ExecutionSummary()
+    stale.nodes[0].CopyFrom(
+        execution_summary_pb2.ExecutionSummary.Node(
+            id=0, name="stale", num_produced_elements=1
+        )
+    )
+    out_queue.put(stale)
+
+    worker_stats = stats._ExecutionStats(
+        stats.StatsConfig(
+            name="fresh",
+            stats_out_queue=out_queue,  # pyrefly: ignore[bad-argument-type]
+        ),
+        [],
+    )
+    worker_stats._summary.num_produced_elements = 7
+    worker_stats._summary.total_processing_time_ns = 700
+
+    calls = 0
+
+    def _should_report_once():
+      nonlocal calls
+      calls += 1
+      return calls == 1
+
+    worker_stats._should_report = _should_report_once
+    worker_stats._send_stats_to_main_process_loop()
+
+    latest = out_queue.get_nowait()
+    self.assertEqual(latest.nodes[0].name, "fresh")
+    self.assertEqual(latest.nodes[0].num_produced_elements, 7)
+
+  def test_output_spec_empty_parents_returns_self_output_spec(self):
+    node_stats = stats._ExecutionStats(
+        stats.StatsConfig(name="no_parents", transform_mutates_spec=False), ()
+    )
+    self.assertIsNone(node_stats.output_spec)
+    summary = node_stats._get_execution_summary()
+    self.assertEqual(summary.nodes[0].output_spec, "None")
 
 
 @absltest.skipIf(platform.system() == "Windows", "Broken under Windows.")
