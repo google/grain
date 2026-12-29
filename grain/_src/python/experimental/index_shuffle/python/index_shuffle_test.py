@@ -38,6 +38,14 @@ class IndexShuffleTest(parameterized.TestCase):
       seen.add(y)
     self.assertLen(seen, 10_000)
 
+  def test_index_shuffle_is_bijective_at_even_power_of_two_boundary(self):
+    max_index = 2**16
+    seen = {
+        index_shuffle.index_shuffle(x, max_index, seed=0, rounds=4)
+        for x in range(max_index + 1)
+    }
+    self.assertLen(seen, max_index + 1)
+
   def test_index_shuffle_single_record(self):
     self.assertEqual(
         0, index_shuffle.index_shuffle(index=0, max_index=0, seed=0, rounds=4)

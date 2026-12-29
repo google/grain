@@ -5,6 +5,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 
 ## Unreleased
 
+* Bug fixes:
+  * Fixed `index_shuffle` dropping the highest index and duplicating another
+    value when the dataset length is one greater than an even power of two.
+
 * New features:
   * Added `MapDataset.random_map_with_key` and
     `IterDataset.random_map_with_key`, which pass a deterministic per-element
