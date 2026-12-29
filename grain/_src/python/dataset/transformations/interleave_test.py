@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 import threading
 from typing import cast
 from unittest import mock
@@ -669,6 +670,32 @@ class _InterleaveIterDatasetTestBase(parameterized.TestCase):
           event.wait(timeout=10),
           msg=f"Iterator {i} did not start prefetching after set_state.",
       )
+
+  def test_pickle_roundtrip_preserves_stream_position(self):
+    datasets = [
+        dataset.MapDataset.range(i * 10, i * 10 + 4).to_iter_dataset()
+        for i in range(4)
+    ]
+    ds = self._create_dataset(
+        datasets,
+        cycle_length=2,
+        num_make_iter_threads=2,
+        make_iter_buffer_size=2,
+    )
+    ref_iter = ds.__iter__()
+    self.addCleanup(ref_iter.close)
+    it = ds.__iter__()
+    self.addCleanup(it.close)
+
+    prefix_ref = [next(ref_iter) for _ in range(3)]
+    prefix_it = [next(it) for _ in range(3)]
+    self.assertEqual(prefix_it, prefix_ref)
+
+    restored = pickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        pickle.dumps(it)
+    )
+    self.addCleanup(restored.close)
+    self.assertEqual(list(restored), list(ref_iter))
 
 
 if __name__ == "__main__":

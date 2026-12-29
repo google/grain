@@ -435,6 +435,41 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
         f" cycle_length={self._cycle_length})"
     )
 
+  def __getstate__(self) -> dict[str, Any]:
+    # Serialize constructor arguments and logical checkpoint state instead of
+    # `_prefetch_ds_iter` (which captures `weakref.ref(self)` in a
+    # `functools.partial`) and live sub-iterators/prefetch threads.
+    return {
+        "datasets": self._datasets,
+        "cycle_length": self._cycle_length,
+        "num_make_iter_threads": self._num_make_iter_threads,
+        "make_iter_buffer_size": self._make_iter_buffer_size,
+        "iter_buffer_size": self._iter_buffer_size,
+        "keep_iterators_after_stop_iteration": (
+            self._keep_iterators_after_stop_iteration
+        ),
+        "closed": self._closed,
+        "dataset_options": self._ctx.dataset_options,
+        "state": None if self._closed else self.get_state(),
+    }
+
+  def __setstate__(self, state: dict[str, Any]) -> None:
+    self.__init__(
+        datasets=state["datasets"],
+        cycle_length=state["cycle_length"],
+        num_make_iter_threads=state["num_make_iter_threads"],
+        make_iter_buffer_size=state["make_iter_buffer_size"],
+        iter_buffer_size=state["iter_buffer_size"],
+    )
+    self._keep_iterators_after_stop_iteration = state[
+        "keep_iterators_after_stop_iteration"
+    ]
+    self._ctx.dataset_options = state["dataset_options"]
+    if state["closed"]:
+      self.close()
+    elif state["state"] is not None:
+      self.set_state(state["state"])
+
   def _get_iterator_start_state(self, index: int) -> dict[str, Any]:
     if index not in self._cached_start_states:
       it = _add_prefetch_and_make_iterator(
