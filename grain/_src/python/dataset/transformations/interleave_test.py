@@ -102,6 +102,47 @@ class _IteratorIdIterDataset(dataset.IterDataset):
     return _IteratorIdDatasetIterator(self._parent.__iter__())
 
 
+class InterleaveShardRestoreTest(parameterized.TestCase):
+
+  @parameterized.parameters(0, 4, None)
+  def test_restore_does_not_restart_exhausted_shards(self, steps):
+    ds = interleave.InterleaveIterDataset(
+        [
+            dataset.MapDataset.source([1, 2, 3, 4]).to_iter_dataset(),
+            dataset.MapDataset.source([5]).to_iter_dataset(),
+        ],
+        cycle_length=2,
+    )
+    original = iter(ds)
+    restored = iter(ds)
+    self.addCleanup(original.close)
+    self.addCleanup(restored.close)
+    assert isinstance(original, dataset.SupportsSlicedStateManagement)
+    assert isinstance(restored, dataset.SupportsSlicedStateManagement)
+    if steps is None:
+      list(original)  # Exhaust both shards.
+    else:
+      for _ in range(steps):
+        next(original)
+    restored.set_shard_states(original.get_shard_states())
+    self.assertEqual(list(restored), list(original))
+
+  def test_restore_skips_exhausted_shard_before_next_active_shard(self):
+    datasets = [
+        dataset.MapDataset.source(values).to_iter_dataset()
+        for values in ([1, 2, 3], [4], [5, 6, 7])
+    ]
+    original = iter(interleave.InterleaveIterDataset(datasets, cycle_length=3))
+    restored = iter(interleave.InterleaveIterDataset(datasets, cycle_length=1))
+    self.addCleanup(original.close)
+    self.addCleanup(restored.close)
+    assert isinstance(original, dataset.SupportsSlicedStateManagement)
+    assert isinstance(restored, dataset.SupportsSlicedStateManagement)
+    self.assertEqual([next(original) for _ in range(5)], [1, 4, 5, 2, 6])
+    restored.set_shard_states(original.get_shard_states())
+    self.assertEqual(list(restored), [3, 7])
+
+
 @absltest.skipThisClass("Base class")
 class _InterleaveIterDatasetTestBase(parameterized.TestCase):
 
