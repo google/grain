@@ -116,16 +116,16 @@ class ArrayRecordDataSource(ARDataSource):
         underlying `ArrayRecord` reader version.
     """
     array_record_signature = inspect.signature(ARDataSource.__init__)
+    init_kwargs: dict[str, Any] = {}
     if "reader_options" in array_record_signature.parameters:
-      super().__init__(paths, reader_options)
+      init_kwargs["reader_options"] = reader_options
     elif reader_options is not None:
       # Reader options should not be set if they are not supported by the
       # current version of ArrayRecord.
       raise ValueError(
           "reader_options is not supported in this version of ArrayRecord."
       )
-    else:
-      super().__init__(paths)
+    super().__init__(paths, **init_kwargs)
     _api_usage_counter.Increment("ArrayRecordDataSource")
 
   @dataset_stats.trace_input_pipeline(stage_category=dataset_stats.IPL_CAT_READ)
