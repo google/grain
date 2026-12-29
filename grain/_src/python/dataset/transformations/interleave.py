@@ -264,6 +264,7 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
     ):
       if it_state is None:
         self._iterators_in_use[index_in_cycle] = None
+        self._exhausted_iterator_state[index_in_cycle] = None
       elif exhausted[index_in_cycle] == 0:
         iterator = self._iterators_in_use[index_in_cycle]
         if (
@@ -291,6 +292,7 @@ class InterleaveDatasetIterator(dataset.DatasetIterator[T]):
         if it_state:
           iterator.set_state(it_state)
         self._iterators_in_use[index_in_cycle] = iterator
+        self._exhausted_iterator_state[index_in_cycle] = None
       else:
         self._exhausted_iterator_state[index_in_cycle] = it_state
         self._iterators_in_use[index_in_cycle] = None
