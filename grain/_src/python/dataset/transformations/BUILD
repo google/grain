@@ -202,6 +202,7 @@ py_test(
         ":testing_util",
         "//grain/_src/python/dataset",
         "@abseil-py//absl/testing:absltest",
+        "@abseil-py//absl/testing:parameterized",
         "@pypi//numpy:pkg",
     ],
 )

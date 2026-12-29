@@ -48,6 +48,7 @@ class PackingDatasetIterator(dataset.DatasetIterator):
       pack_alignment_struct: Any = None,
       padding_struct: Any = None,
       max_sequences_per_bin: int | None = None,
+      densification_tries: int = 0,
   ):
     """Initializes the generic packing iterator.
 
@@ -65,8 +66,15 @@ class PackingDatasetIterator(dataset.DatasetIterator):
       padding_struct: Optional per-feature padding values.
       max_sequences_per_bin: Optional maximum number of input sequences that can
         be packed into a bin
+      densification_tries: Number of tries to densify packed bins using
+        first-fit decreasing re-sorting when an element does not fit.
     """
     super().__init__(parent)
+    if densification_tries < 0:
+      raise ValueError(
+          "`densification_tries` must be non-negative, but got"
+          f" {densification_tries}."
+      )
     self._packer_cls = packer_cls
     self._num_packing_bins = num_packing_bins
     self._length_struct = length_struct
@@ -77,6 +85,7 @@ class PackingDatasetIterator(dataset.DatasetIterator):
     self._pack_alignment_struct = pack_alignment_struct
     self._padding_struct = padding_struct
     self._max_sequences_per_bin = max_sequences_per_bin
+    self._densification_tries = densification_tries
     self._combined_struct = copy.copy(length_struct)
     if isinstance(self._combined_struct, dict):
       for k in meta_features:
@@ -86,6 +95,8 @@ class PackingDatasetIterator(dataset.DatasetIterator):
 
   def _reset(self):
     self._current_batch = None  # Not yet fully packed.
+    self._current_batch_elements: list[Any] = []
+    self._current_batch_densifications = 0
     # The parent state to restore to get back to our current state.
     self._last_emitted_batch_parent_state = self._parent.get_state()
     # The parent state after constructing the current completed packed batch.
@@ -172,6 +183,40 @@ class PackingDatasetIterator(dataset.DatasetIterator):
           padding_struct=self._padding_struct,
           max_sequences_per_bin=self._max_sequences_per_bin,
       )
+    self._current_batch_elements = []
+    self._current_batch_densifications = 0
+
+  def _try_densify_current_batch(
+      self, element: Any, failing_components: Sequence[Any]
+  ) -> bool:
+    """Attempts to repack the current batch plus `element` in descending order."""
+    assert self._current_batch is not None
+    current_batch = self._current_batch
+    candidates = [*self._current_batch_elements, element]
+    sort_indices = current_batch.get_sort_component_indices(failing_components)
+
+    def _sort_key(elem: Any) -> tuple[int, ...]:
+      lengths = current_batch.get_element_lengths(elem)
+      return tuple(-int(lengths[idx]) for idx in sort_indices)
+
+    candidates.sort(key=_sort_key)
+
+    denser_batch = self._packer_cls(
+        candidates[0],
+        self._num_packing_bins,
+        self._length_struct,
+        meta_features=self._meta_features,
+        pack_alignment_struct=self._pack_alignment_struct,
+        padding_struct=self._padding_struct,
+        max_sequences_per_bin=self._max_sequences_per_bin,
+    )
+    for candidate in candidates:
+      if denser_batch.try_add_to_batch(candidate) is not None:
+        return False
+
+    self._current_batch = denser_batch
+    self._current_batch_elements = candidates
+    return True
 
   @dataset_stats.record_next_duration_if_output
   @dataset_stats.trace_input_pipeline_next(
@@ -243,27 +288,37 @@ class PackingDatasetIterator(dataset.DatasetIterator):
 
         # Try adding element to the current packed batch.
         failing_components = self._current_batch.try_add_to_batch(element)
+        if failing_components is None:
+          if self._densification_tries > 0:
+            self._current_batch_elements.append(element)
+          continue
+
+        if self._current_batch_densifications < self._densification_tries:
+          self._current_batch_densifications += 1
+          if self._try_densify_current_batch(element, failing_components):
+            continue
 
       # When we have a full batch, yield the current packed data,
       # and then start a new batch with this element.
-      if failing_components is not None:
-        with timer:
-          self._finalize_current_batch(element)
-          self._current_batch_parent_state = prior_iterator_state
-          assert self._current_batch is not None
+      with timer:
+        self._finalize_current_batch(element)
+        self._current_batch_parent_state = prior_iterator_state
+        assert self._current_batch is not None
 
-          if self._current_batch.try_add_to_batch(element) is not None:
-            # If we can't pack a single example into an empty batch then we
-            # can't continue at all.
-            element_shape = tree_lib.map_structure(lambda x: x.shape, element)
-            raise ValueError(
-                "Could not add element to empty packed batch! Packed batch has"
-                f" packing sequence_lengths: {self._length_struct} while"
-                f" element has shape: {element_shape}"
-            )
+        if self._current_batch.try_add_to_batch(element) is not None:
+          # If we can't pack a single example into an empty batch then we
+          # can't continue at all.
+          element_shape = tree_lib.map_structure(lambda x: x.shape, element)
+          raise ValueError(
+              "Could not add element to empty packed batch! Packed batch has"
+              f" packing sequence_lengths: {self._length_struct} while"
+              f" element has shape: {element_shape}"
+          )
+        if self._densification_tries > 0:
+          self._current_batch_elements.append(element)
 
-        # We now have packed batch.
-        return next(self)
+      # We now have packed batch.
+      return next(self)
 
 
 class PackIterDataset(dataset.IterDataset):
@@ -283,6 +338,7 @@ class PackIterDataset(dataset.IterDataset):
       pack_alignment_struct: Any = None,
       padding_struct: Any = None,
       max_sequences_per_bin: int | None = None,
+      densification_tries: int = 0,
   ):
     """Initializes the generic packing dataset.
 
@@ -303,6 +359,8 @@ class PackIterDataset(dataset.IterDataset):
       padding_struct: Optional per-feature padding values.
       max_sequences_per_bin: Optional maximum number of input sequences that can
         be packed into a bin
+      densification_tries: Number of tries to densify packed bins using
+        first-fit decreasing re-sorting when an element does not fit.
     """
     super().__init__(parent)
     self._packer_cls = packer_cls
@@ -315,11 +373,17 @@ class PackIterDataset(dataset.IterDataset):
     self._pack_alignment_struct = pack_alignment_struct
     self._padding_struct = padding_struct
     self._max_sequences_per_bin = max_sequences_per_bin
+    self._densification_tries = densification_tries
 
     if max_sequences_per_bin is not None and max_sequences_per_bin <= 0:
       raise ValueError(
           "If specified, `max_sequences_per_bin` must be a positive integer,"
           f" but got {max_sequences_per_bin}."
+      )
+    if densification_tries < 0:
+      raise ValueError(
+          "`densification_tries` must be non-negative, but got"
+          f" {densification_tries}."
       )
 
   def __iter__(self) -> dataset.DatasetIterator:
@@ -335,6 +399,7 @@ class PackIterDataset(dataset.IterDataset):
         pack_alignment_struct=self._pack_alignment_struct,
         padding_struct=self._padding_struct,
         max_sequences_per_bin=self._max_sequences_per_bin,
+        densification_tries=self._densification_tries,
     )
 
 
@@ -405,6 +470,7 @@ class FirstFitPackIterDataset(PackIterDataset):
       pack_alignment_struct: Any = None,
       padding_struct: Any = None,
       max_sequences_per_bin: int | None = None,
+      densification_tries: int = 0,
   ):
     """Creates a dataset that packs sequences using the first-fit strategy.
 
@@ -424,6 +490,8 @@ class FirstFitPackIterDataset(PackIterDataset):
       padding_struct: Optional per-feature padding values.
       max_sequences_per_bin: Optional maximum number of input sequences that can
         be packed into a bin
+      densification_tries: Number of tries to densify packed bins using
+        first-fit decreasing re-sorting when an element does not fit.
     """
     super().__init__(
         parent,
@@ -437,6 +505,7 @@ class FirstFitPackIterDataset(PackIterDataset):
         pack_alignment_struct=pack_alignment_struct,
         padding_struct=padding_struct,
         max_sequences_per_bin=max_sequences_per_bin,
+        densification_tries=densification_tries,
     )
 
   def __str__(self) -> str:
@@ -503,6 +572,7 @@ class BestFitPackIterDataset(PackIterDataset):
       pack_alignment_struct: Any = None,
       padding_struct: Any = None,
       max_sequences_per_bin: int | None = None,
+      densification_tries: int = 0,
   ):
     """Creates a dataset that packs sequences using the best-fit strategy.
 
@@ -522,6 +592,8 @@ class BestFitPackIterDataset(PackIterDataset):
       padding_struct: Optional per-feature padding values.
       max_sequences_per_bin: Optional maximum number of input sequences that can
         be packed into a bin
+      densification_tries: Number of tries to densify packed bins using
+        first-fit decreasing re-sorting when an element does not fit.
     """
     super().__init__(
         parent,
@@ -535,6 +607,7 @@ class BestFitPackIterDataset(PackIterDataset):
         pack_alignment_struct=pack_alignment_struct,
         padding_struct=padding_struct,
         max_sequences_per_bin=max_sequences_per_bin,
+        densification_tries=densification_tries,
     )
 
   def __str__(self) -> str:

@@ -227,6 +227,9 @@ class PackedBatch(abc.ABC, Generic[_T]):
     # Flatten internal buffers and pre-calculate paths for efficient access.
     self._flat_paths_and_max = tree_lib.flatten_with_path(self._length_struct)
     self._feature_paths = [p for (p, _) in self._flat_paths_and_max]
+    self._feature_path_to_index = {
+        p: i for i, p in enumerate(self._feature_paths)
+    }
     self._capacities = np.array(
         [int(m) for (_, m) in self._flat_paths_and_max], dtype=np.int64
     )
@@ -285,6 +288,26 @@ class PackedBatch(abc.ABC, Generic[_T]):
         dtype=np.int64,
         count=len(flat_element),
     )
+
+  def get_element_lengths(self, element: Any) -> np.ndarray:
+    """Returns a flat vector of packable feature lengths for `element`."""
+    packable_element = tree_lib.map_structure_up_to(
+        self._length_struct, lambda x: x, element
+    )
+    return self._get_element_lengths_flat(packable_element)
+
+  def get_sort_component_indices(
+      self, failing_components: Sequence[Any]
+  ) -> tuple[int, ...]:
+    """Returns all feature indices ordered by `failing_components` first."""
+    failing_indices = [
+        self._feature_path_to_index[path] for path in failing_components
+    ]
+    seen = set(failing_indices)
+    remaining_indices = [
+        i for i in range(len(self._feature_paths)) if i not in seen
+    ]
+    return tuple(failing_indices + remaining_indices)
 
   def add_element_to_batch(self, element: Any, row: int) -> None:
     """Adds an element to the specified row using pre-flattened buffers."""
@@ -382,7 +405,7 @@ class FirstFitPackedBatch(PackedBatch[_T]):
     # in order of number of rows they failed in, with highest number of failing
     # rows first.
     fail_counts = np.sum(~features_fit, axis=1)
-    order = np.argsort(-fail_counts)
+    order = np.argsort(-fail_counts, kind="stable")
     failing_components = [
         self._feature_paths[i] for i in order if fail_counts[i] > 0
     ]
@@ -439,7 +462,7 @@ class BestFitPackedBatch(PackedBatch[_T]):
     if not np.any(fittable_mask):
       features_fit = new_free_cells <= self._capacities[:, np.newaxis]
       fail_counts = np.sum(~features_fit, axis=1)
-      order = np.argsort(-fail_counts)
+      order = np.argsort(-fail_counts, kind="stable")
       failing_components = [
           self._feature_paths[i] for i in order if fail_counts[i] > 0
       ]
