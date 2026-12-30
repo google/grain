@@ -155,6 +155,16 @@ class SelectionMapTest(absltest.TestCase):
     self.assertEqual(expected_indices, indices)
     self.assertEqual(expected_dataset, unrolled_dataset)
 
+  def test_scaling_integer_weights_preserves_selection(self):
+    parents = [dataset.MapDataset.range(1000), dataset.MapDataset.range(2000)]
+    reference = mix.SelectionWithProportionsMap(parents, (1, 2))
+    expected = [reference[i] for i in range(len(reference))]
+    for factor in (97, np.int16(200), 10**20):
+      with self.subTest(factor=factor):
+        scaled = mix.SelectionWithProportionsMap(parents, (factor, 2 * factor))
+        self.assertLen(scaled, len(reference))
+        self.assertEqual([scaled[i] for i in range(len(scaled))], expected)
+
   def test_getitem_with_numpy_integer_index_does_not_overflow(self):
     selection_map = mix.SelectionWithProportionsMap(
         parents=[
