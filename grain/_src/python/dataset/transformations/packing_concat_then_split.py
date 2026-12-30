@@ -162,11 +162,9 @@ class _CtsElement:
       The left and right elements. If the element is not split, returns None
       for the left element and the original element for the right element.
     """
-    # We split at the very beginning.
-    if all(x == 0 for x in split_points.values()):
-      return None, self
     left_slices = {}
     right_slices = {}
+    all_left_empty = True
     for key, p in split_points.items():
       sl = self.slices[key]
       if sl != _EMPTY_SLICE:
@@ -174,18 +172,25 @@ class _CtsElement:
       else:
         feature = self.features[key]
         start, stop = 0, (1 if np.ndim(feature) == 0 else len(feature))
+      if p != start:
+        all_left_empty = False
       left_slices[key] = (start, p)
       right_slices[key] = (p, stop)
+    # We split at the very beginning of every feature slice.
+    if all_left_empty:
+      return None, self
     left = dataclasses.replace(self, slices=left_slices)
     right = dataclasses.replace(self, slices=right_slices)
     return left, right
 
   def get_sliced_features(self, key: str) -> Mapping[str, Any]:
     feature = self.features[key]
-    if np.ndim(feature) != 0 and key in self.slices:
+    if key in self.slices:
       sl = self.slices[key]
       if sl != _EMPTY_SLICE:
-        start, stop = self.slices[key]
+        start, stop = sl
+        if np.ndim(feature) == 0:
+          return np.atleast_1d(feature)[start:stop]
         return feature[start:stop]
     return feature
 
@@ -298,6 +303,8 @@ class _ConcatThenSplitDatasetIterator(dataset.DatasetIterator):
         # For non-meta features also handle segment_ids and positions.
         sequence = element.get_sliced_features(key)
         sequence_length = 1 if np.ndim(sequence) == 0 else len(sequence)  # pyrefly: ignore[bad-argument-type]
+        if sequence_length == 0:
+          continue
         replace_with_bos = (
             self._config.bos_handling
             == BOSHandling.REPLACE_FIRST_TOKEN_WITH_BOS
@@ -375,17 +382,17 @@ class _ConcatThenSplitDatasetIterator(dataset.DatasetIterator):
           return element
         new_tokens_in_buffer[key] = sequence_length
       else:
+        if element.slices[key] == _EMPTY_SLICE:
+          start_index = 0
+        else:
+          start_index = element.slices[key][0]
         if sequence_length > available_tokens:
           needs_splitting = True
-          if element.slices[key] == _EMPTY_SLICE:
-            start_index = 0
-          else:
-            start_index = element.slices[key][0]
           split_points[key] = start_index + available_tokens
           new_tokens_in_buffer[key] = available_tokens
         else:
           # No splitting.
-          split_points[key] = sequence_length
+          split_points[key] = start_index + sequence_length
           new_tokens_in_buffer[key] = sequence_length
 
     if needs_splitting:
