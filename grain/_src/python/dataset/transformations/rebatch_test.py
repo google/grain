@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for rebatch transformation."""
 
+import collections
+import json
 from typing import Any
 
 from absl.testing import absltest
@@ -405,6 +407,98 @@ class RebatchIterDatasetTest(parameterized.TestCase):
       next(ds_iter)
     with self.assertRaises(StopIteration):
       next(ds_iter)
+
+  @parameterized.product(
+      rebatch_size=(1, 2, 3, 4, 5),
+      drop_remainder=(False, True),
+  )
+  def test_rebatch_preserves_mapping_keys(
+      self, rebatch_size, drop_remainder
+  ):
+    source = [
+        {
+            "tokens": np.array([0, 1]),
+            "metadata": {
+                "labels": np.array([100, 101]),
+                "mask": np.array([True, False]),
+            },
+        },
+        {
+            "metadata": {
+                "mask": np.array([False, True]),
+                "labels": np.array([102, 103]),
+            },
+            "tokens": np.array([2, 3]),
+        },
+        {
+            "tokens": np.array([4]),
+            "metadata": {
+                "mask": np.array([True]),
+                "labels": np.array([104]),
+            },
+        },
+    ]
+    ds = rebatch.RebatchIterDataset(
+        dataset.MapDataset.source(source).to_iter_dataset(),
+        batch_size=rebatch_size,
+        drop_remainder=drop_remainder,
+    )
+    n = 5 - (5 % rebatch_size) if drop_remainder else 5
+    expected = [
+        {
+            "tokens": np.arange(i, min(i + rebatch_size, n)),
+            "metadata": {
+                "labels": 100 + np.arange(i, min(i + rebatch_size, n)),
+                "mask": np.array([True, False, False, True, True])[
+                    i : min(i + rebatch_size, n)
+                ],
+            },
+        }
+        for i in range(0, n, rebatch_size)
+    ]
+    self._assert_trees_equal(list(ds), expected)
+
+  def test_rebatch_ordered_dict_checkpoint(self):
+    # JAX sorts plain dict keys but preserves OrderedDict insertion order.
+    source = [
+        collections.OrderedDict(tokens=np.arange(2), labels=np.arange(100, 102)),
+        collections.OrderedDict(labels=np.arange(102, 104), tokens=np.arange(2, 4)),
+        collections.OrderedDict(tokens=np.arange(4, 6), labels=np.arange(104, 106)),
+    ]
+    ds = rebatch.RebatchIterDataset(
+        dataset.MapDataset.source(source).to_iter_dataset(), batch_size=3
+    )
+    it = iter(ds)
+    first = next(it)
+    # The checkpoint falls halfway through the reversed input batch.
+    state = json.loads(json.dumps(it.get_state()))
+    second = next(it)
+    restored = iter(ds)
+    restored.set_state(state)
+
+    np.testing.assert_array_equal(first["tokens"], [0, 1, 2])
+    np.testing.assert_array_equal(first["labels"], [100, 101, 102])
+    for result in (second, next(restored)):
+      np.testing.assert_array_equal(result["tokens"], [3, 4, 5])
+      np.testing.assert_array_equal(result["labels"], [103, 104, 105])
+    self.assertEmpty(list(restored))
+
+  @parameterized.parameters("missing", "extra", "renamed")
+  def test_rebatch_rejects_different_keys(self, change):
+    first = {"tokens": np.array([0]), "labels": np.array([1])}
+    second = dict(first)
+    if change == "missing":
+      del second["labels"]
+    elif change == "extra":
+      second["mask"] = np.array([True])
+    else:
+      second["target"] = second.pop("labels")
+    ds = rebatch.RebatchIterDataset(
+        dataset.MapDataset.source([first, second]).to_iter_dataset(),
+        batch_size=2,
+    )
+    with self.assertRaisesRegex(ValueError, "same tree leaves"):
+      next(iter(ds))
 
   def test_negative_batch_size(self):
     with self.assertRaises(ValueError):

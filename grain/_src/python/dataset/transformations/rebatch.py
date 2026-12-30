@@ -136,6 +136,7 @@ class _RebatchDatasetIterator(dataset.DatasetIterator):
     self._current_batch: list[Any] | None = None
     self._batch_idx = 0
     self._treedef = None
+    self._leaf_paths = []
     self._last_parent_state = self._parent.get_state()
 
   def get_state(self) -> dict[str, Any]:
@@ -151,10 +152,23 @@ class _RebatchDatasetIterator(dataset.DatasetIterator):
     self._current_batch = None
 
   def _flatten(self, pytree_element):
-    """Flattens the pytree element, if first time, caches the tree def."""
+    """Flattens each batch in the first batch's leaf order."""
+    paths_and_leaves = tree_lib.flatten_with_path(pytree_element)
     if self._treedef is None:
       self._treedef = pytree_element
-    return tree_lib.flatten(pytree_element)
+      self._leaf_paths = [path for path, _ in paths_and_leaves]
+      return [leaf for _, leaf in paths_and_leaves]
+    # Align leaves with the first element's structure. The pure-Python tree
+    # backend flattens mappings in insertion order, which may differ by batch.
+    by_path = dict(paths_and_leaves)
+    if len(by_path) != len(self._leaf_paths):
+      raise ValueError("Rebatching requires batches with the same tree leaves.")
+    try:
+      return [by_path[path] for path in self._leaf_paths]
+    except KeyError as exc:
+      raise ValueError(
+          "Rebatching requires batches with the same tree leaves."
+      ) from exc
 
   @stats.record_next_duration_if_output
   @stats.trace_input_pipeline_next(stage_category=stats.IPL_CAT_PREPROCESSING)
