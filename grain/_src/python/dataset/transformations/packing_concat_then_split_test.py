@@ -754,6 +754,191 @@ class ConcatThenSplitIterDatasetTest(parameterized.TestCase):
         ],
     )
 
+  def test_multi_feature_split_multiple_times(self):
+    data = [
+        {
+            "inputs": np.arange(0, 10, dtype=np.int32),
+            "targets": np.arange(10, 15, dtype=np.int32),
+        },
+        {
+            "inputs": np.array([20, 21], dtype=np.int32),
+            "targets": np.array([200, 201], dtype=np.int32),
+        },
+    ]
+    ds = packing_concat_then_split.ConcatThenSplitIterDataset(
+        dataset.MapDataset.source(data).to_iter_dataset(),
+        length_struct={"inputs": 4, "targets": 4},
+    )
+    actual_elements = list(ds)
+    self.assert_equal_elements(
+        actual_elements,
+        [
+            {
+                "inputs": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "targets": np.asarray([10, 11, 12, 13], dtype=np.int32),
+                "targets_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "targets_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+            },
+            {
+                "inputs": np.asarray([4, 5, 6, 7], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "targets": np.asarray([14, 0, 0, 0], dtype=np.int32),
+                "targets_segment_ids": np.asarray([1, 0, 0, 0], dtype=np.int32),
+                "targets_positions": np.asarray([0, 0, 0, 0], dtype=np.int32),
+            },
+            {
+                "inputs": np.asarray([8, 9, 20, 21], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 2, 2], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 0, 1], dtype=np.int32),
+                "targets": np.asarray([200, 201, 0, 0], dtype=np.int32),
+                "targets_segment_ids": np.asarray([2, 2, 0, 0], dtype=np.int32),
+                "targets_positions": np.asarray([0, 1, 0, 0], dtype=np.int32),
+            },
+        ],
+    )
+    experimental.assert_equal_output_after_checkpoint(ds)
+
+  def test_multi_feature_split_multiple_times_with_meta_and_scalar(self):
+    data = [
+        {
+            "inputs": np.arange(0, 10, dtype=np.int32),
+            "targets": np.arange(10, 15, dtype=np.int32),
+            "label": np.int32(7),
+            "index": np.int32(1),
+        },
+        {
+            "inputs": np.array([20, 21], dtype=np.int32),
+            "targets": np.array([200, 201], dtype=np.int32),
+            "label": np.int32(8),
+            "index": np.int32(2),
+        },
+    ]
+    ds = packing_concat_then_split.ConcatThenSplitIterDataset(
+        dataset.MapDataset.source(data).to_iter_dataset(),
+        length_struct={"inputs": 4, "targets": 4, "label": 4, "index": 4},
+        meta_features={"index"},
+    )
+    actual_elements = list(ds)
+    self.assert_equal_elements(
+        actual_elements,
+        [
+            {
+                "inputs": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "targets": np.asarray([10, 11, 12, 13], dtype=np.int32),
+                "targets_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "targets_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "label": np.asarray([7, 0, 0, 0], dtype=np.int32),
+                "label_segment_ids": np.asarray([1, 0, 0, 0], dtype=np.int32),
+                "label_positions": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "index": np.asarray([1, 0, 0, 0], dtype=np.int32),
+            },
+            {
+                "inputs": np.asarray([4, 5, 6, 7], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "targets": np.asarray([14, 0, 0, 0], dtype=np.int32),
+                "targets_segment_ids": np.asarray([1, 0, 0, 0], dtype=np.int32),
+                "targets_positions": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "label": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "label_segment_ids": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "label_positions": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "index": np.asarray([1, 0, 0, 0], dtype=np.int32),
+            },
+            {
+                "inputs": np.asarray([8, 9, 20, 21], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 2, 2], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 0, 1], dtype=np.int32),
+                "targets": np.asarray([200, 201, 0, 0], dtype=np.int32),
+                "targets_segment_ids": np.asarray([2, 2, 0, 0], dtype=np.int32),
+                "targets_positions": np.asarray([0, 1, 0, 0], dtype=np.int32),
+                "label": np.asarray([8, 0, 0, 0], dtype=np.int32),
+                "label_segment_ids": np.asarray([2, 0, 0, 0], dtype=np.int32),
+                "label_positions": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "index": np.asarray([1, 2, 0, 0], dtype=np.int32),
+            },
+        ],
+    )
+    experimental.assert_equal_output_after_checkpoint(ds)
+
+  def test_bos_handling_skips_empty_slices(self):
+    # 1) Empty remainder slice must not write BOS into padding.
+    ds_remainder = packing_concat_then_split.ConcatThenSplitIterDataset(
+        dataset.MapDataset.source([
+            {
+                "inputs": np.arange(1, 9, dtype=np.int32),
+                "targets": np.arange(10, 14, dtype=np.int32),
+            }
+        ]).to_iter_dataset(),
+        length_struct={"inputs": 4, "targets": 4},
+        bos_handling=BOSHandling.REPLACE_FIRST_TOKEN_WITH_BOS,
+        bos_features={"inputs", "targets"},
+        bos_token_id=999,
+    )
+    self.assert_equal_elements(
+        list(ds_remainder),
+        [
+            {
+                "inputs": np.asarray([999, 2, 3, 4], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "targets": np.asarray([999, 11, 12, 13], dtype=np.int32),
+                "targets_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "targets_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+            },
+            {
+                "inputs": np.asarray([999, 6, 7, 8], dtype=np.int32),
+                "inputs_segment_ids": np.asarray([1, 1, 1, 1], dtype=np.int32),
+                "inputs_positions": np.asarray([0, 1, 2, 3], dtype=np.int32),
+                "targets": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "targets_segment_ids": np.asarray([0, 0, 0, 0], dtype=np.int32),
+                "targets_positions": np.asarray([0, 0, 0, 0], dtype=np.int32),
+            },
+        ],
+    )
+
+    # 2) Zero-length feature after a full buffer must not raise IndexError.
+    ds_full_buf = packing_concat_then_split.ConcatThenSplitIterDataset(
+        dataset.MapDataset.source([
+            {
+                "inputs": np.array([1, 2], dtype=np.int32),
+                "targets": np.array([10, 11, 12, 13], dtype=np.int32),
+            },
+            {
+                "inputs": np.arange(3, 11, dtype=np.int32),
+                "targets": np.array([], dtype=np.int32),
+            },
+        ]).to_iter_dataset(),
+        length_struct={"inputs": 4, "targets": 4},
+        bos_handling=BOSHandling.REPLACE_FIRST_TOKEN_WITH_BOS,
+        bos_features={"inputs", "targets"},
+        bos_token_id=999,
+    )
+    batches = list(ds_full_buf)
+    np.testing.assert_array_equal(
+        batches[0]["targets"], np.asarray([999, 11, 12, 13], dtype=np.int32)
+    )
+    np.testing.assert_array_equal(
+        batches[1]["targets"], np.asarray([0, 0, 0, 0], dtype=np.int32)
+    )
+
+  def test_cts_element_split_at_slice_start_returns_none_left(self):
+    elem = packing_concat_then_split._CtsElement(
+        parent_state={},
+        features={
+            "inputs": np.arange(10, dtype=np.int32),
+            "targets": np.arange(10, 20, dtype=np.int32),
+        },
+        slices={"inputs": (4, 10), "targets": (4, 10)},
+    )
+    left, right = elem.split({"inputs": 4, "targets": 4})
+    self.assertIsNone(left)
+    self.assertIs(right, elem)
+
   def assert_equal_elements(
       self,
       actual_elements: list[dict[str, np.ndarray]],
