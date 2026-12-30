@@ -514,7 +514,7 @@ class MonitoringTest(absltest.TestCase):
             description='Histogram of source read time in microseconds.',
             units=monitoring.Units.MICROSECONDS,
         ),
-        bucketer=monitoring.Bucketer.PowersOf(4.0),
+        bucketer=monitoring.Bucketer.PowersOf(1.25),
         fields=[('source', str)],
     )
 

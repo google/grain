@@ -452,14 +452,15 @@ _source_read_time_ns = EventMetric(
 
 # Same data as `_source_read_time_ns`, but in microseconds. The nanosecond
 # buckets overflow at 4^16ns (~4s), which hides the tail of extremely slow
-# (and costly) reads; the microsecond buckets reach ~1.2h.
+# (and costly) reads; the microsecond buckets use a 1.25x growth factor to
+# resolve tail percentiles up to ~1h.
 _source_read_time_us = EventMetric(
     '/grain/python/dataset/source_read_time_us',
     metadata=Metadata(
         description='Histogram of source read time in microseconds.',
         units=Units.MICROSECONDS,
     ),
-    bucketer=Bucketer.PowersOf(4.0),
+    bucketer=Bucketer.PowersOf(1.25),
     fields=[('source', str)],
 )
 
