@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Iterator, Sequence
+import contextlib
 import copy
 import functools
 from multiprocessing import queues
@@ -590,18 +591,20 @@ class ThreadPrefetchDatasetIterator(dataset.DatasetIterator[T]):
 
     self._prefetch_should_stop.clear()
 
-    self._prefetch_thread = threading.Thread(
-        target=functools.partial(
-            _put_iterator_elements_in_buffer,
-            iterator=self._maybe_nonnative_parent,  # pyrefly: ignore[bad-argument-type]
-            buffer=self._buffer,
-            should_stop=self._prefetch_should_stop,
-            stats=self._stats,
-        ),
-        daemon=True,
-        name=f"grain-thread-prefetch-{str(self)}",
-    )
-    self._prefetch_thread.start()
+    prefetch_ctx = contextlib.nullcontext()
+    with prefetch_ctx:
+      self._prefetch_thread = threading.Thread(
+          target=functools.partial(
+              _put_iterator_elements_in_buffer,
+              iterator=self._maybe_nonnative_parent,  # pyrefly: ignore[bad-argument-type]
+              buffer=self._buffer,
+              should_stop=self._prefetch_should_stop,
+              stats=self._stats,
+          ),
+          daemon=True,
+          name=f"grain-thread-prefetch-{str(self)}",
+      )
+      self._prefetch_thread.start()
 
   @dataset_stats.record_next_duration_if_output
   @dataset_stats.trace_input_pipeline_next(
