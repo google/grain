@@ -130,6 +130,20 @@ class MakeBatchTest(absltest.TestCase):
     ):
       make_batch_parallel(values)
 
+  def test_parallel_copy_rejects_broadcastable_shapes(self):
+    # A row of length one broadcasts into a longer row under assignment.
+    # Changing the parallel copy threshold must not change stack semantics.
+    values = [
+        {"x": np.array([1, 2, 3])},
+        {"x": np.array([4])},
+    ]
+    with mock.patch.object(batch, "_PARALLEL_BATCHING_MIN_TOTAL_BYTES", 0):
+      parallel = batch._MakeBatchParallel()
+      for rows in (values, values[::-1]):
+        with self.subTest(first_shape=rows[0]["x"].shape):
+          with self.assertRaisesRegex(ValueError, "same structure"):
+            parallel(rows)
+
   def test_batch_different_structures_error(self):
     values = [{"a": np.asarray([1, 2, 3])}, {"b": np.asarray(0.5)}]
     with self.assertRaisesRegex(

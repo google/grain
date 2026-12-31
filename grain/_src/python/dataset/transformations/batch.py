@@ -128,6 +128,11 @@ class _MakeBatchParallel:
       if sum(x.nbytes for x in xs) < _PARALLEL_BATCHING_MIN_TOTAL_BYTES:  # pyrefly: ignore[missing-attribute]
         return self._stack(xs)
 
+      # Assignment broadcasts singleton axes, whereas np.stack requires
+      # identical shapes. Check before allocating output or scheduling copies.
+      if any(x.shape != first_arg.shape for x in xs):
+        raise ValueError("all input arrays must have the same shape")
+
       if not self._output_to_shared_memory or dtype.hasobject:
         out = np.empty(shape, dtype=dtype)
       else:
