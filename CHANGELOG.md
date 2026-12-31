@@ -77,6 +77,10 @@ changes. Best viewed [here](https://google-grain.readthedocs.io/en/latest/change
 * Deprecations:
 
 * Bug fixes:
+  * Fixed `grain.experimental.get_next_index` on an exhausted
+    `IterDataset.batch(..., drop_remainder=True)` iterator counting the dropped
+    partial batch, so restoring the returned index with `set_next_index` raised
+    `IndexError` instead of resuming at the end.
   * Fixed `ElasticIterator.close()` not closing the underlying iterator because
     it checked for `"_base_iterator"` instead of the cached property
     `"base_iterator"`.

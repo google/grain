@@ -964,6 +964,24 @@ class BatchIterDatasetTest(parameterized.TestCase):
       actual = next(ds_iter)
       np.testing.assert_allclose(actual, expected[i])
 
+  @parameterized.parameters(
+      dict(num_elements=10, batch_size=3, expected_num_batches=3),
+      dict(num_elements=9, batch_size=3, expected_num_batches=3),
+      dict(num_elements=2, batch_size=3, expected_num_batches=0),
+  )
+  def test_next_index_after_exhaustion_with_drop_remainder(
+      self, num_elements, batch_size, expected_num_batches
+  ):
+    ds = dataset.MapDataset.range(0, num_elements).to_iter_dataset()
+    ds = batch.BatchIterDataset(ds, batch_size=batch_size, drop_remainder=True)
+    ds_iter = ds.__iter__()
+    self.assertLen(list(ds_iter), expected_num_batches)
+    next_index = dataset.get_next_index(ds_iter)
+    self.assertEqual(next_index, expected_num_batches)
+    restored_iter = ds.__iter__()
+    dataset.set_next_index(restored_iter, next_index)
+    self.assertEqual(list(restored_iter), [])
+
   @parameterized.named_parameters(
       dict(
           testcase_name="source_ds_jax",
