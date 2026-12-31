@@ -150,6 +150,16 @@ class SourceMapDatasetTest(absltest.TestCase):
     with self.assertRaises(AssertionError):
       ds.set_slice(slice(0, 1, 1), sequential_slice=False)
 
+  def test_repeated_slices_use_original_source(self):
+    ds = source.SourceMapDataset(range(11))  # pyrefly: ignore[bad-argument-type]
+    for worker, count in ((1, 3), (1, 3), (12, 13), (2, 3), (0, 1)):
+      with self.subTest(worker=worker, count=count):
+        sl = slice(worker, None, count)
+        ds.set_slice(sl, sequential_slice=True)
+        expected = source.RangeMapDataset(11)
+        expected.set_slice(sl, sequential_slice=True)
+        self.assertEqual(list(ds), list(expected))
+
   def test_set_slice(self):
     ds = source.SourceMapDataset(range(21))  # pyrefly: ignore[bad-argument-type]
     worker_index = 2
