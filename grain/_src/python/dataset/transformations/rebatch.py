@@ -220,11 +220,9 @@ class _RebatchDatasetIterator(dataset.DatasetIterator):
           batch_dim_needed -= batch_dim
 
     with self._stats.record_self_time(offset_ns=timer.value()):
-      # `to_concatenate` only holds empty slices when the state was restored
-      # after the last parent batch was consumed completely.
-      if not to_concatenate or not any(
-          len(piece) for piece in to_concatenate[0]
-      ):
+      # No elements were collected: the parent is exhausted. After restoring a
+      # state, `to_concatenate` can still hold empty slices in this case.
+      if batch_dim_needed == self._batch_size:
         raise StopIteration
       result_leaves: list[np.ndarray] = []
       for i in range(len(to_concatenate)):

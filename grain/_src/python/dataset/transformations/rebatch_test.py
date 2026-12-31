@@ -369,8 +369,10 @@ class RebatchIterDatasetTest(parameterized.TestCase):
       dict(num_elements=12, batch_size=3, rebatch_size=4),
       dict(num_elements=30, batch_size=3, rebatch_size=5),
       dict(num_elements=6, batch_size=2, rebatch_size=3),
+      # A shorter last batch is left after the restored state.
+      dict(num_elements=14, batch_size=3, rebatch_size=4),
   )
-  def test_set_state_after_last_element_stops(
+  def test_set_state_after_last_full_batch(
       self, num_elements, batch_size, rebatch_size
   ):
     parent_ds = (
@@ -380,14 +382,18 @@ class RebatchIterDatasetTest(parameterized.TestCase):
     )
     ds = rebatch.RebatchIterDataset(parent_ds, batch_size=rebatch_size)
     ds_iter = iter(ds)
-    num_batches = len(list(ds))
-    for _ in range(num_batches):
+    num_full_batches = num_elements // rebatch_size
+    for _ in range(num_full_batches):
       next(ds_iter)
     state = ds_iter.get_state()
 
     restored_iter = iter(ds)
     restored_iter.set_state(state)
-    self.assertEmpty(list(restored_iter))
+    expected = list(ds)[num_full_batches:]
+    actual = list(restored_iter)
+    self.assertLen(actual, len(expected))
+    for actual_batch, expected_batch in zip(actual, expected):
+      np.testing.assert_array_equal(actual_batch, expected_batch)
 
   def test_example_docstring(self):
     parent_ds = dataset.MapDataset.range(1, 9).batch(2).to_iter_dataset()
