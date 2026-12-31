@@ -61,6 +61,8 @@ class SliceMapDataset(dataset.MapDataset[T]):
     return self._length
 
   def _sliced_index(self, index: int) -> int:
+    if not self._length:
+      raise IndexError("Cannot index an empty slice.")
     if self._wrap_around:
       return self._start + (index % len(self)) * self._step
     parent_epoch, relative_offset = divmod(index, len(self))
@@ -125,6 +127,8 @@ class ReindexMapDataset(dataset.MapDataset[T]):
     return len(self._indices)
 
   def _reindexed_index(self, index: int) -> int:
+    if not len(self):
+      raise IndexError("Cannot index an empty reindexed dataset.")
     parent_epoch, relative_offset = divmod(index, len(self))
     parent_index = self._indices[relative_offset]
     return parent_index + parent_epoch * self._parent_length
