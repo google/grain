@@ -153,9 +153,11 @@ class SourceMapDataset(dataset.MapDataset):
 
   def set_slice(self, sl: slice, sequential_slice: bool = False) -> None:
     assert sequential_slice, "Only sequential slicing is supported."
-    if not self._original_source_map_dataset:
+    if self._original_source_map_dataset is None:
       self._original_source_map_dataset = SourceMapDataset(self._source)
-    new_slice = self._get_sequential_slice(sl)
+    # Compute the bounds on the same source that will receive the slice.
+    # Using the preceding shard's length would shrink each reassignment.
+    new_slice = self._original_source_map_dataset._get_sequential_slice(sl)
     self._source = self._original_source_map_dataset.slice(new_slice)
 
   def log_lineage(self):
