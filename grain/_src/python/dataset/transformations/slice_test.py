@@ -126,6 +126,21 @@ class SliceMapDatasetTest(parameterized.TestCase):
     actual_data = ds._getitems(indices)
     self.assertSequenceEqual(actual_data, expected_data)
 
+  def test_index_empty_views(self):
+    parent = dataset.MapDataset.range(10)
+    for view in (
+        slice_ds.SliceMapDataset(parent, slice(3, 3)),
+        slice_ds.SliceMapDataset(parent, slice(0), wrap_around=True),
+        slice_ds.ReindexMapDataset(parent, []),
+    ):
+      self.assertEmpty(view)
+      self.assertEmpty(view._getitems([]))
+      for index in (0, -1):
+        with self.assertRaises(IndexError):
+          _ = view[index]
+        with self.assertRaises(IndexError):
+          view._getitems([index])
+
   def test_slice_of_empty_dataset_is_empty(self):
     ds = EmptyMapDataset()
     ds = slice_ds.SliceMapDataset(ds, slice(0, 10))
