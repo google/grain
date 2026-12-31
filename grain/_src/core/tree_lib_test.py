@@ -117,6 +117,20 @@ class TreeTest(parameterized.TestCase):
         {"B": "v1", "A": "v2"},
     )
 
+  @parameterized.parameters(
+      ([1, 2], [3]),
+      ([], [1]),
+      ({"a": 1}, {"b": 2}),
+      ({"a": [1]}, {"a": [2, 3]}),
+  )
+  def test_mapping_rejects_incompatible_children(self, first, second):
+    with self.assertRaises(ValueError):
+      tree_lib.map_structure(lambda x, y: x + y, first, second)
+    with self.assertRaises(ValueError):
+      tree_lib.map_structure_with_path(
+          lambda path, x, y: x + y, first, second
+      )
+
   def test_assert_same_structure(self):
     tree_lib.assert_same_structure({"B": "v1", "A": "v2"}, {"B": 10, "A": 20})
 

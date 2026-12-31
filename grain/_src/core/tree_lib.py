@@ -86,13 +86,24 @@ try:
 
 except ImportError:
 
+  def _zip_mappings(first, *others):
+    # Check before indexing. Reading a missing defaultdict key would mutate
+    # the input, and batch transforms expect ValueError for mismatched trees.
+    for other in others:
+      if not isinstance(other, _MAPPING_TYPES) or first.keys() != other.keys():
+        raise ValueError("Mismatched mapping keys in input trees.")
+    return epy.zip_dict(first, *others)
+
   def map_structure(f, *trees, is_leaf=None):
     """Pure Python version of `jax.tree_util.tree_map`."""
     a = trees[0]
     if is_leaf is not None and is_leaf(a):
       return f(*trees)
     elif isinstance(a, _SEQUENCE_TYPES):
-      new_items = (map_structure(f, *v, is_leaf=is_leaf) for v in zip(*trees))
+      new_items = (
+          map_structure(f, *v, is_leaf=is_leaf)
+          for v in zip(*trees, strict=True)
+      )
       if epy.is_namedtuple(a):
         return type(a)(*new_items)
       else:
@@ -100,7 +111,7 @@ except ImportError:
     elif isinstance(a, _MAPPING_TYPES):
       new_items = (
           (k, map_structure(f, *v, is_leaf=is_leaf))
-          for k, v in epy.zip_dict(*trees)
+          for k, v in _zip_mappings(*trees)
       )
       if isinstance(a, collections.defaultdict):
         new_tree = type(a)(a.default_factory)
@@ -216,7 +227,7 @@ except ImportError:
     elif isinstance(a, _SEQUENCE_TYPES):
       new_items = (
           _map_structure_with_path(prefix + (i,), f, *v, is_leaf=is_leaf)
-          for i, v in enumerate(zip(*trees))
+          for i, v in enumerate(zip(*trees, strict=True))
       )
       if epy.is_namedtuple(a):
         return type(a)(*new_items)
@@ -225,7 +236,7 @@ except ImportError:
     elif isinstance(a, _MAPPING_TYPES):
       new_items = (
           (k, _map_structure_with_path(prefix + (k,), f, *v, is_leaf=is_leaf))
-          for k, v in epy.zip_dict(*trees)
+          for k, v in _zip_mappings(*trees)
       )
       if isinstance(a, collections.defaultdict):
         new_tree = type(a)(a.default_factory)
