@@ -20,7 +20,11 @@ from multiprocessing import queues
 from multiprocessing import shared_memory
 import os
 import queue
+import signal
+import subprocess
 import sys
+import textwrap
+import threading
 import time
 import traceback
 import types
@@ -49,6 +53,23 @@ _T = TypeVar('_T')
 def _process_prefetch_worker_init_fn():
   log_formatter = std_logging.Formatter('[Worker 0 out of 1] %(message)s')
   logging.get_absl_handler().setFormatter(log_formatter)
+
+
+def _is_process_running(pid: int) -> bool:
+  """Returns whether `pid` is running and has not exited as a zombie."""
+  if os.path.isdir('/proc'):
+    try:
+      with open(f'/proc/{pid}/stat') as f:
+        # The state follows the parenthesized command name.
+        state = f.read().rsplit(')', 1)[1].split()[0]
+    except FileNotFoundError:
+      return False
+    return state != 'Z'
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  return True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1189,6 +1210,85 @@ class MultiprocessingPrefetchTest(parameterized.TestCase):
     # The worker exits on its own. If it could not write out what it had queued,
     # it would be killed after the timeout and have a negative exit code.
     self.assertEqual(worker.exitcode, 0)
+
+  @parameterized.parameters('SIGKILL', 'SIGTERM')
+  def test_workers_exit_when_parent_is_killed(self, signal_name: str):
+    # The parent iterates an mp_prefetch pipeline with full worker buffers and
+    # reports the PIDs of its worker processes before it gets killed.
+    parent_code = textwrap.dedent("""
+        import multiprocessing as mp
+        import time
+        from grain._src.python import options
+        from grain._src.python.dataset import dataset
+
+        ds = (
+            dataset.MapDataset.range(1_000_000)
+            .to_iter_dataset()
+            .mp_prefetch(options.MultiprocessingOptions(num_workers=2))
+        )
+        it = iter(ds)
+        for _ in range(10):
+          next(it)
+        print(*(p.pid for p in mp.active_children()), flush=True)
+        while True:
+          next(it)
+          time.sleep(0.01)
+        """)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    parent = subprocess.Popen(
+        [sys.executable, '-c', parent_code],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    worker_pids = []
+    try:
+      worker_pids = [int(pid) for pid in parent.stdout.readline().split()]
+      self.assertLen(worker_pids, 2)
+      os.kill(parent.pid, getattr(signal, signal_name))
+      parent.wait()
+      deadline = time.monotonic() + 30
+      while time.monotonic() < deadline and any(
+          _is_process_running(pid) for pid in worker_pids
+      ):
+        time.sleep(0.1)
+      self.assertEmpty([pid for pid in worker_pids if _is_process_running(pid)])
+    finally:
+      parent.kill()
+      parent.wait()
+      parent.stdout.close()
+      for pid in worker_pids:
+        if _is_process_running(pid):
+          os.kill(pid, signal.SIGKILL)
+
+  def test_parent_watcher_stops_worker_when_logging_blocks(self):
+    # The parent has exited: its end of the pipe is closed, so the sentinel is
+    # ready. A log handler that blocks must not keep the watcher from setting
+    # `should_stop` and arming the forced exit.
+    parent_end, child_end = mp.Pipe(duplex=False)
+    child_end.close()
+    parent = mock.Mock(sentinel=parent_end, pid=12345)
+    should_stop = threading.Event()
+    release_logging = threading.Event()
+    exited = threading.Event()
+    with mock.patch.object(
+        process_prefetch.mp, 'parent_process', return_value=parent
+    ), mock.patch.object(
+        process_prefetch.logging,
+        'warning',
+        side_effect=lambda *args: release_logging.wait(),
+    ), mock.patch.object(
+        process_prefetch, '_PARENT_DEATH_EXIT_TIMEOUT_S', 0.05
+    ), mock.patch.object(
+        process_prefetch.os, '_exit', side_effect=lambda code: exited.set()
+    ):
+      try:
+        process_prefetch._stop_when_parent_exits(should_stop)
+        self.assertTrue(should_stop.wait(5))
+        self.assertTrue(exited.wait(5))
+      finally:
+        release_logging.set()
+        parent_end.close()
 
 
 if __name__ == '__main__':
