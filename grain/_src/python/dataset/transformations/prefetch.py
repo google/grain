@@ -158,6 +158,8 @@ class PrefetchDatasetIterator(dataset.DatasetIterator[T]):
     self._next_returned_index = 0
     self._next_buffered_index = 0
     self._buffer = collections.deque()
+    # Number of consecutive done futures at the front of `_buffer`.
+    self._ready_count = 0
     self._lock = threading.Lock()
     self._executor_wrapper = None
 
@@ -199,13 +201,18 @@ class PrefetchDatasetIterator(dataset.DatasetIterator[T]):
     )
 
   def _measure_prefetch_depth(self):
-    ready_count = 0
-    for future in self._buffer:
-      if future.done():
-        ready_count += 1
-      else:
-        break
-    _prefetch_ready_elements.Record(ready_count)
+    # A done future stays done, so continue from the previous count instead of
+    # checking the whole buffer for every element.
+    while (
+        self._ready_count < len(self._buffer)
+        and self._buffer[self._ready_count].done()
+    ):
+      self._ready_count += 1
+    _prefetch_ready_elements.Record(self._ready_count)
+
+  def _pop_buffer(self) -> futures.Future[T]:
+    self._ready_count = max(0, self._ready_count - 1)
+    return self._buffer.popleft()
 
   @dataset_stats.record_next_duration_if_output
   @dataset_stats.trace_input_pipeline_next(
@@ -230,7 +237,7 @@ class PrefetchDatasetIterator(dataset.DatasetIterator[T]):
             # Fill the buffer on the first iteration.
             self._fill_buffer()
           self._measure_prefetch_depth()
-          element = self._buffer.popleft()
+          element = self._pop_buffer()
           # Prefetch elements until the buffer is full again.
           self._fill_buffer()
           element = element.result()
@@ -238,7 +245,7 @@ class PrefetchDatasetIterator(dataset.DatasetIterator[T]):
           # In case prefetch buffer size was decreased, we still want to consume
           # the already prefetched elements.
           if self._buffer:
-            element = self._buffer.popleft().result()
+            element = self._pop_buffer().result()
           else:
             element = self._stats.record_bytes_consumed(
                 self._map_parent[self._next_returned_index]
@@ -270,6 +277,7 @@ class PrefetchDatasetIterator(dataset.DatasetIterator[T]):
         )
 
       # Cancel all pending futures in the buffer.
+      self._ready_count = 0
       while self._buffer:
         future = self._buffer.popleft()
         future.cancel()
