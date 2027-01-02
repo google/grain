@@ -86,6 +86,14 @@ try:
 
 except ImportError:
 
+  def _zip_sequences(first, *others):
+    # Iteration alone can treat mapping keys or array elements as children.
+    # Validate the node before calling the leaf function on any of its items.
+    for other in others:
+      if type(other) is not type(first) or len(other) != len(first):
+        raise ValueError("Mismatched sequence types or lengths in input trees.")
+    return zip(first, *others, strict=True)
+
   def _zip_mappings(first, *others):
     # Check before indexing. Reading a missing defaultdict key would mutate
     # the input, and batch transforms expect ValueError for mismatched trees.
@@ -102,7 +110,7 @@ except ImportError:
     elif isinstance(a, _SEQUENCE_TYPES):
       new_items = (
           map_structure(f, *v, is_leaf=is_leaf)
-          for v in zip(*trees, strict=True)
+          for v in _zip_sequences(*trees)
       )
       if epy.is_namedtuple(a):
         return type(a)(*new_items)
@@ -227,7 +235,7 @@ except ImportError:
     elif isinstance(a, _SEQUENCE_TYPES):
       new_items = (
           _map_structure_with_path(prefix + (i,), f, *v, is_leaf=is_leaf)
-          for i, v in enumerate(zip(*trees, strict=True))
+          for i, v in enumerate(_zip_sequences(*trees))
       )
       if epy.is_namedtuple(a):
         return type(a)(*new_items)

@@ -120,16 +120,21 @@ class TreeTest(parameterized.TestCase):
   @parameterized.parameters(
       ([1, 2], [3]),
       ([], [1]),
+      ([1], {2: 3}),
+      ((1,), [2]),
+      ([1], 2),
+      ({"a": [1]}, {"a": np.array([2])}),
       ({"a": 1}, {"b": 2}),
       ({"a": [1]}, {"a": [2, 3]}),
   )
   def test_mapping_rejects_incompatible_children(self, first, second):
+    def unexpected_leaf(*unused_args):
+      self.fail("Visited a leaf of an incompatible node.")
+
     with self.assertRaises(ValueError):
-      tree_lib.map_structure(lambda x, y: x + y, first, second)
+      tree_lib.map_structure(unexpected_leaf, first, second)
     with self.assertRaises(ValueError):
-      tree_lib.map_structure_with_path(
-          lambda path, x, y: x + y, first, second
-      )
+      tree_lib.map_structure_with_path(unexpected_leaf, first, second)
 
   def test_assert_same_structure(self):
     tree_lib.assert_same_structure({"B": "v1", "A": "v2"}, {"B": 10, "A": 20})
